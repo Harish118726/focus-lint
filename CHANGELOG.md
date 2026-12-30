@@ -2,6 +2,21 @@
 
 All notable changes to `focus-lint` are documented in this file.
 
+## 0.4.0 (2026-12-30)
+
+### Multi-Currency FX Conversion (Stdlib Only)
+- Added `src/focus_lint/fx.py` supporting 160+ ISO-4217 currencies with exact `Decimal` cross-rate conversion, keyless live fetch (`open.er-api.com` with `frankfurter.app` fallback), 12-hour local TTL cache (`~/.cache/focus-lint/`), offline snapshot loading/saving (`--fx-rates`), and zero-decimal currency awareness (`JPY`, `KRW`, `CLP`, `VND`, etc.).
+- Added `focus-lint fx [--base USD] [--output fx_rates.json] [--no-cache] [--format text|json]` and wired `--base-currency`, `--fx-live`, and `--fx-rates` across `inspect`, `anomalies`, `forecast`, `diff`, `tags`, `dashboard`, `run`, and zero-arg `focus-lint`.
+- Added offline **Display Currency** switcher (`#currSel`) inside `focus-dashboard.html` powered by `Intl.NumberFormat` (zero network calls inside HTML, preserving strict `default-src 'none'` CSP), widening left axis padding on trend/scatter SVGs and adding currency-aware CSV/brief exports.
+- Added clearly labeled synthetic fixture `examples/sample_fx_rates.json` for offline tests and demos.
+
+### Stress-Test Fixes, Performance & Distribution (`FL-01`–`FL-05`)
+- **FL-01 (`validator.py`, `sarif.py`, `cli.py`):** Added bounded `_IssueCollector` with `--max-issues` (default `500`, `0` = unlimited) preserving exact total `error_count` / `warning_count` and emitting an `issues_truncated` summary notice in text, GitHub annotations, and SARIF v2.1.0. Cuts 100k noisy CSV peak RAM from `46.90 MB` to **`0.17 MB`** (275× lower) and 10k SARIF peak RAM from `41.81 MB` to **`0.85 MB`** (49× lower).
+- **FL-02 (`assets/`, `README.md`):** Embedded static dark and light `v0.4.0` dashboard screenshots at the top of `README.md`.
+- **FL-03 (`.github/workflows/publish.yml`):** Added OIDC Trusted Publishing GitHub Actions workflow (`pypa/gh-action-pypi-publish@release/v1`) for secret-free PyPI releases.
+- **FL-05 (`anomalies.py`, `dashboard.py`):** Extracted `score_anomalies_from_aggregates()` and fused dashboard summary + anomaly aggregation into a **single streaming pass** with bounded tag/date caches. Cuts 50k-row dashboard wall time from `3.05s` to **`1.17s`** (**2.6× faster, -61.6%**) at `0.26 MB` peak RAM (`63.5 KB` HTML).
+- Verified `_parse_decimal()` rejects `sNaN`, `-sNaN`, `NaN`, `Infinity`, `-Infinity`, and booleans with dedicated unit tests (`tests/test_fx_and_qa.py`).
+
 ## 0.3.1 (2026-12-30)
 
 ### Audit, Performance & Security Fixes

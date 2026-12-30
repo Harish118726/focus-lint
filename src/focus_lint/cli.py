@@ -16,6 +16,7 @@ from focus_lint.anomalies import (
     format_markdown,
 )
 from focus_lint.dashboard import write_dashboard
+from focus_lint.fx import FxRates, fetch_live_rates, resolve_fx, save_fx_rates
 from focus_lint.governance import (
     TIER_PRESETS,
     check_tag_coverage,
@@ -26,7 +27,7 @@ from focus_lint.governance import (
 )
 from focus_lint.normalizer import SUPPORTED_PROVIDERS, normalize_file
 from focus_lint.sarif import anomaly_report_to_sarif, validation_report_to_sarif
-from focus_lint.validator import Issue, inspect_file, validate_file
+from focus_lint.validator import DEFAULT_MAX_ISSUES, Issue, inspect_file, validate_file
 from focus_lint.webhooks import format_discord_payload, format_slack_payload
 
 
@@ -46,6 +47,24 @@ def _default_demo_paths() -> tuple[Path, Path | None]:
     )
 
 
+def _add_fx_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--base-currency",
+        default=None,
+        help="Target ISO-4217 reporting currency (e.g. USD, INR, EUR, JPY).",
+    )
+    p.add_argument(
+        "--fx-live",
+        action="store_true",
+        help="Fetch live exchange rates (keyless open.er-api.com with local 12h cache).",
+    )
+    p.add_argument(
+        "--fx-rates",
+        default=None,
+        help="Path to offline FX snapshot JSON file.",
+    )
+
+
 def _run_pipeline(
     input_path: Path,
     output_path: str | Path,
@@ -55,6 +74,8 @@ def _run_pipeline(
     budget_usd: float | None = None,
     required_tags: tuple[str, ...] | None = None,
     open_browser: bool = False,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> int:
     resolved_metric = str(metric or cfg.get("metric", "EffectiveCost"))
     cfg_budget = cfg.get("budget_usd")
@@ -76,6 +97,8 @@ def _run_pipeline(
         input_path,
         metric=resolved_metric,
         policy_path=policy_path,
+        base_currency=base_currency,
+        fx=fx,
     )
     out = write_dashboard(
         input_path=input_path,
@@ -84,12 +107,15 @@ def _run_pipeline(
         policy_path=policy_path,
         budget_usd=resolved_budget,
         required_tags=resolved_tags,
+        base_currency=base_currency,
+        fx=fx,
     )
     size_kb = out.stat().st_size / 1024.0
+    fx_tag = f" fx={fx.source}({base_currency or fx.base})" if fx is not None else ""
     print(
         f"RUN | {input_path} | rows={val_rep.row_count} "
         f"errors={val_rep.error_count} warnings={val_rep.warning_count} "
-        f"anomalies={len(anom_rep.anomalies)} suppressed={anom_rep.suppressed_count}"
+        f"anomalies={len(anom_rep.anomalies)} suppressed={anom_rep.suppressed_count}{fx_tag}"
     )
     print(f"DASHBOARD | wrote {out.resolve()} ({size_kb:.1f} KB)")
     if open_browser:
@@ -156,6 +182,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Open the generated dashboard in the default browser.",
     )
+    _add_fx_args(parser)
     sub = parser.add_subparsers(dest="command", required=False)
 
     # run (explicit alias for end-to-end pipeline -> dashboard)
@@ -170,6 +197,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--budget-usd", type=float, default=None, help="Monthly budget in USD.")
     run_p.add_argument("--required-tags", default=None, help="Comma-separated tag keys.")
     run_p.add_argument("--open", action="store_true", help="Open generated dashboard in browser.")
+    _add_fx_args(run_p)
 
     # validate
     val_p = sub.add_parser("validate", help="Validate a FOCUS export against schema rules.")
@@ -186,6 +214,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Fail with exit code 1 on warnings as well as errors.",
     )
+    val_p.add_argument(
+        "--max-issues",
+        type=int,
+        default=DEFAULT_MAX_ISSUES,
+        help=(
+            f"Cap stored per-row issues to bound memory (default: {DEFAULT_MAX_ISSUES}; "
+            "0 = unlimited)."
+        ),
+    )
 
     # inspect
     insp_p = sub.add_parser("inspect", help="Print cost, provider, and charge-category summary.")
@@ -196,6 +233,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="text",
         help="Output format (default: text).",
     )
+    _add_fx_args(insp_p)
 
     # anomalies
     anom_p = sub.add_parser(
@@ -234,6 +272,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Exit with code 1 if any anomaly meets or exceeds this severity.",
     )
+    _add_fx_args(anom_p)
 
     # init
     init_p = sub.add_parser("init", help="Create a starter .focus-lint.json config file.")
@@ -253,6 +292,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fc_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
     fc_p.add_argument("--include-non-usage", action="store_true")
     fc_p.add_argument("--format", choices=("text", "json"), default="text")
+    _add_fx_args(fc_p)
 
     # diff
     diff_p = sub.add_parser("diff", help="Compare baseline vs current FOCUS exports.")
@@ -261,6 +301,7 @@ def _build_parser() -> argparse.ArgumentParser:
     diff_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
     diff_p.add_argument("--min-delta-usd", type=float, default=0.0)
     diff_p.add_argument("--format", choices=("text", "json"), default="text")
+    _add_fx_args(diff_p)
 
     # tags
     tags_p = sub.add_parser("tags", help="Measure row and spend tag allocation coverage.")
@@ -269,6 +310,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tags_p.add_argument("--min-coverage-pct", type=float, default=None)
     tags_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
     tags_p.add_argument("--format", choices=("text", "json"), default="text")
+    _add_fx_args(tags_p)
 
     # normalize
     norm_p = sub.add_parser("normalize", help="Normalize raw GCP/AWS/Azure CSV to FOCUS v1.0 CSV.")
@@ -294,6 +336,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated required tag keys (default: env,team).",
     )
+    _add_fx_args(dash_p)
+
+    # fx
+    fx_p = sub.add_parser("fx", help="Fetch and optionally save live ISO-4217 FX rates.")
+    fx_p.add_argument("--base", default="USD", help="Base ISO-4217 currency code (default: USD).")
+    fx_p.add_argument("--output", default=None, help="Optional path to save JSON snapshot.")
+    fx_p.add_argument("--no-cache", action="store_true", help="Bypass local 12h FX cache.")
+    fx_p.add_argument("--format", choices=("text", "json"), default="text")
     return parser
 
 
@@ -304,12 +354,19 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command is None:
             sample, policy = _default_demo_paths()
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
             return _run_pipeline(
                 input_path=sample,
                 output_path=args.output or "focus-dashboard.html",
                 cfg=cfg,
                 policy_path=policy,
                 open_browser=args.open,
+                base_currency=base_curr,
+                fx=fx,
             )
 
         if args.command == "run":
@@ -324,6 +381,11 @@ def main(argv: list[str] | None = None) -> int:
                 if args.required_tags is not None
                 else None
             )
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
             return _run_pipeline(
                 input_path=in_path,
                 output_path=args.output,
@@ -333,11 +395,29 @@ def main(argv: list[str] | None = None) -> int:
                 budget_usd=args.budget_usd,
                 required_tags=req_tags,
                 open_browser=args.open,
+                base_currency=base_curr,
+                fx=fx,
             )
+
+        if args.command == "fx":
+            fx = fetch_live_rates(base=args.base, use_cache=not args.no_cache)
+            saved = save_fx_rates(fx, args.output) if args.output else None
+            if args.format == "json":
+                print(json.dumps(fx.to_dict(), indent=2))
+            else:
+                extra = f" saved={saved}" if saved else ""
+                print(
+                    f"FX | base={fx.base} currencies={len(fx.rates)} "
+                    f"source={fx.source} date={fx.date}{extra}"
+                )
+            return 0
 
         if args.command == "validate":
             strict = bool(cfg.get("strict", False)) if args.strict is None else args.strict
-            report = validate_file(args.file)
+            if args.max_issues < 0:
+                print("ERROR | --max-issues must be >= 0.", file=sys.stderr)
+                return 2
+            report = validate_file(args.file, max_issues=args.max_issues)
             if args.format == "json":
                 print(json.dumps(report.to_dict(), indent=2))
             elif args.format == "sarif":
@@ -345,6 +425,13 @@ def main(argv: list[str] | None = None) -> int:
             elif args.format == "github":
                 for issue in report.issues:
                     print(_format_github_issue(report.path, issue))
+                if report.truncated_issues > 0:
+                    print(
+                        f"::warning file={_escape_gh_prop(report.path)},"
+                        f"title=focus-lint%3A%20issues_truncated::"
+                        f"{report.truncated_issues} additional issue(s) omitted "
+                        f"(--max-issues {args.max_issues})."
+                    )
                 status = "PASS" if report.passed(strict=strict) else "FAIL"
                 print(
                     f"{status} | {report.path} | rows={report.row_count} "
@@ -360,16 +447,31 @@ def main(argv: list[str] | None = None) -> int:
                     loc = f"row {issue.row}" if issue.row is not None else "schema"
                     col = f" [{issue.column}]" if issue.column else ""
                     print(f"  {issue.severity:5s} ({loc}{col}) {issue.rule}: {issue.message}")
+                if report.truncated_issues > 0:
+                    print(
+                        f"  WARN  (summary) issues_truncated: "
+                        f"{report.truncated_issues} additional issue(s) omitted "
+                        f"(--max-issues {args.max_issues}; pass --max-issues 0 for all)."
+                    )
             return 0 if report.passed(strict=strict) else 1
 
         if args.command == "inspect":
-            summary = inspect_file(args.file)
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
+            summary = inspect_file(args.file, base_currency=base_curr, fx=fx)
             if args.format == "json":
                 print(json.dumps(summary, indent=2))
             else:
                 print(f"Summary | {summary['path']} | rows={summary['rows']}")
                 if summary["currencies"]:
                     print(f"  Currencies:          {', '.join(summary['currencies'])}")
+                if summary.get("base_currency"):
+                    fx_info = summary.get("fx")
+                    fx_note = f" ({fx_info['source']} {fx_info['date']})" if fx_info else ""
+                    print(f"  Reporting Currency:  {summary['base_currency']}{fx_note}")
                 print(f"  Total BilledCost:    {summary['total_billed_cost']:.4f}")
                 print(f"  Total EffectiveCost: {summary['total_effective_cost']:.4f}")
                 print("  EffectiveCost by Provider:")
@@ -381,6 +483,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "anomalies":
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
             metric = args.metric or cfg.get("metric", "EffectiveCost")
             threshold = (
                 args.threshold if args.threshold is not None else float(cfg.get("threshold", 3.5))
@@ -415,6 +522,8 @@ def main(argv: list[str] | None = None) -> int:
                 lookback_days=args.lookback_days,
                 policy_path=args.policy,
                 min_history_samples=args.min_history_samples,
+                base_currency=base_curr,
+                fx=fx,
             )
             if args.format == "json":
                 print(json.dumps(report.to_dict(), indent=2))
@@ -440,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"excluded_non_usage={report.rows_excluded_non_usage}"
                 )
             else:
+                sym = "$" if (report.base_currency in {None, "USD"}) else f"{report.base_currency} "
                 print(
                     f"ANOMALIES | {report.path} | dates={','.join(report.target_dates)} "
                     f"found={len(report.anomalies)} suppressed={report.suppressed_count} "
@@ -452,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                     pct = f" ({a.pct_change:+.1f}%)" if a.pct_change is not None else ""
                     top = (
                         ", ".join(
-                            f"{r['resource_id']}=${r['cost']:.2f}" for r in a.top_resource_ids
+                            f"{r['resource_id']}={sym}{r['cost']:.2f}" for r in a.top_resource_ids
                         )
                         if a.top_resource_ids
                         else "n/a"
@@ -460,8 +570,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(
                         f"  {a.severity:8s} [{a.date}] {entity} | "
                         f"rule={a.rule} driver={a.driver} | "
-                        f"actual=${a.actual_cost:.2f} base=${a.expected_baseline:.2f} "
-                        f"delta=+${a.delta_usd:.2f}{pct} score={a.score:.2f} "
+                        f"actual={sym}{a.actual_cost:.2f} base={sym}{a.expected_baseline:.2f} "
+                        f"delta=+{sym}{a.delta_usd:.2f}{pct} score={a.score:.2f} "
                         f"({a.baseline_type}, n={a.baseline_samples}) | top={top}"
                     )
             return 1 if report.exceeds_threshold(fail_on) else 0
@@ -472,6 +582,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "forecast":
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
             metric = args.metric or cfg.get("metric", "EffectiveCost")
             budget = args.budget_usd if args.budget_usd is not None else cfg.get("budget_usd")
             res = forecast_spend(
@@ -479,50 +594,76 @@ def main(argv: list[str] | None = None) -> int:
                 budget_usd=budget,
                 metric=metric,
                 include_non_usage=args.include_non_usage,
+                base_currency=base_curr,
+                fx=fx,
             )
             if args.format == "json":
                 print(json.dumps(res, indent=2))
             else:
+                sym = (
+                    "$"
+                    if (res.get("base_currency") in {None, "USD"})
+                    else f"{res['base_currency']} "
+                )
                 status = "PASS" if res["passed"] else "FAIL"
                 print(
                     f"{status} | FORECAST | {res['path']} | days={res['days_observed']} "
-                    f"daily_avg=${res['daily_average']:.2f} "
-                    f"projected_30d=${res['projected_30d']:.2f} status={res['budget_status']}"
+                    f"daily_avg={sym}{res['daily_average']:.2f} "
+                    f"projected_30d={sym}{res['projected_30d']:.2f} status={res['budget_status']}"
                 )
                 if res["budget_usd"] is not None:
                     print(
-                        f"  Budget: ${res['budget_usd']:.2f} | "
+                        f"  Budget: {sym}{res['budget_usd']:.2f} | "
                         f"Utilization: {res['budget_utilization_pct']:.1f}% | "
-                        f"Variance: ${res['variance_usd']:+.2f}"
+                        f"Variance: {sym}{res['variance_usd']:+.2f}"
                     )
             return 0 if res["passed"] else 1
 
         if args.command == "diff":
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
             metric = args.metric or cfg.get("metric", "EffectiveCost")
             res = diff_exports(
                 args.baseline,
                 args.current,
                 metric=metric,
                 min_delta_usd=args.min_delta_usd,
+                base_currency=base_curr,
+                fx=fx,
             )
             if args.format == "json":
                 print(json.dumps(res, indent=2))
             else:
+                sym = (
+                    "$"
+                    if (res.get("base_currency") in {None, "USD"})
+                    else f"{res['base_currency']} "
+                )
                 pct = (
                     f" ({res['net_pct_change']:+.1f}%)" if res["net_pct_change"] is not None else ""
                 )
                 print(
                     f"DIFF | {res['baseline_path']} -> {res['current_path']} | "
-                    f"base=${res['baseline_total']:.2f} curr=${res['current_total']:.2f} "
-                    f"delta=${res['net_delta_usd']:+.2f}{pct}"
+                    f"base={sym}{res['baseline_total']:.2f} curr={sym}{res['current_total']:.2f} "
+                    f"delta={sym}{res['net_delta_usd']:+.2f}{pct}"
                 )
                 for p in res["by_provider"]:
-                    print(f"  Provider {p['provider']}: ${p['delta_usd']:+.2f}")
+                    print(f"  Provider {p['provider']}: {sym}{p['delta_usd']:+.2f}")
                 for s in res["by_service"][:10]:
-                    print(f"  Service  {s['provider']} / {s['service']}: ${s['delta_usd']:+.2f}")
+                    print(
+                        f"  Service  {s['provider']} / {s['service']}: {sym}{s['delta_usd']:+.2f}"
+                    )
             return 0
 
         if args.command == "tags":
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
             metric = args.metric or cfg.get("metric", "EffectiveCost")
             req_raw = args.required
             if req_raw is not None:
@@ -539,16 +680,23 @@ def main(argv: list[str] | None = None) -> int:
                 required_tags=req_tags,
                 min_coverage_pct=min_cov,
                 metric=metric,
+                base_currency=base_curr,
+                fx=fx,
             )
             if args.format == "json":
                 print(json.dumps(res, indent=2))
             else:
+                sym = (
+                    "$"
+                    if (res.get("base_currency") in {None, "USD"})
+                    else f"{res['base_currency']} "
+                )
                 status = "PASS" if res["passed"] else "FAIL"
                 print(
                     f"{status} | TAGS | {res['path']} | required={','.join(res['required_tags'])} "
                     f"row_cov={res['row_coverage_pct']:.1f}% "
                     f"spend_cov={res['spend_coverage_pct']:.1f}% "
-                    f"untagged=${res['untagged_spend']:.2f}"
+                    f"untagged={sym}{res['untagged_spend']:.2f}"
                 )
                 for k, v in res["per_tag"].items():
                     print(
@@ -569,6 +717,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "dashboard":
+            base_curr, fx = resolve_fx(
+                base_currency=args.base_currency,
+                fx_live=args.fx_live,
+                fx_rates_path=args.fx_rates,
+            )
             metric = args.metric or cfg.get("metric", "EffectiveCost")
             budget = args.budget_usd if args.budget_usd is not None else cfg.get("budget_usd")
             if args.required_tags is not None:
@@ -582,6 +735,8 @@ def main(argv: list[str] | None = None) -> int:
                 policy_path=args.policy,
                 budget_usd=budget,
                 required_tags=req_tags,
+                base_currency=base_curr,
+                fx=fx,
             )
             size_kb = out.stat().st_size / 1024.0
             print(f"DASHBOARD | wrote {out} ({size_kb:.1f} KB)")

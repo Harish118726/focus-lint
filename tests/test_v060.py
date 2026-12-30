@@ -76,7 +76,9 @@ def test_dashboard_flagship_markers_size_and_airgap(tmp_path: Path) -> None:
     )
     assert raw_match is not None
     data = json.loads(raw_match.group(1))
-    assert data["version"] == "0.3.1"
+    from focus_lint import __version__
+
+    assert data["version"] == __version__
     assert data["suppressed_count"] == 1
     assert data["budget_usd"] == 25000.0
     # Cube rows store [date_i, prov_i, svc_i, is_usage, eff, billed]

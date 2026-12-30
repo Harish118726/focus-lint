@@ -35,21 +35,23 @@ jobs:
         run: ruff format --check src tests scripts benchmarks
       - name: Run pytest
         run: pytest -v
-      - name: CLI smoke tests (v0.1 - v0.3)
+      - name: CLI smoke tests (v0.1 - v0.4)
         run: |
           focus-lint --version
           python -m focus_lint --version
           focus-lint --output /tmp/auto_dash.html
           test -s /tmp/auto_dash.html
-          focus-lint validate examples/sample_valid_focus.csv
+          focus-lint validate examples/sample_valid_focus.csv --max-issues 500
           focus-lint validate examples/sample_valid_focus.csv --format json
           focus-lint validate examples/sample_valid_focus.csv --format sarif > /tmp/val.sarif
           focus-lint validate examples/sample_valid_focus.ndjson
           focus-lint inspect examples/sample_valid_focus.csv
+          focus-lint inspect examples/sample_valid_focus.csv --base-currency INR --fx-rates examples/sample_fx_rates.json
           if focus-lint validate examples/sample_invalid_focus.csv; then exit 1; fi
           focus-lint validate examples/sample_invalid_focus.csv --format github || test $? -eq 1
           focus-lint anomalies examples/sample_enterprise_45d.csv
           focus-lint anomalies examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --format markdown
+          focus-lint anomalies examples/sample_enterprise_45d.csv --base-currency EUR --fx-rates examples/sample_fx_rates.json --format json > /tmp/anom_eur.json
           focus-lint anomalies examples/sample_enterprise_45d.csv --format slack > /tmp/slack.json
           focus-lint anomalies examples/sample_enterprise_45d.csv --format discord > /tmp/discord.json
           focus-lint anomalies examples/sample_enterprise_45d.csv --format sarif > /tmp/anom.sarif
@@ -63,7 +65,7 @@ jobs:
           focus-lint forecast examples/sample_enterprise_45d.csv --budget-usd 25000
           focus-lint diff examples/sample_valid_focus.csv examples/sample_valid_focus.csv
           focus-lint tags examples/sample_valid_focus.csv --required env --min-coverage-pct 60
-          focus-lint dashboard examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --output /tmp/dash.html
+          focus-lint dashboard examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --fx-rates examples/sample_fx_rates.json --base-currency USD --output /tmp/dash.html
       - name: Benchmark smoke test
         run: python scripts/benchmark.py --sizes 1000
       - name: Verify wheel build

@@ -6,7 +6,7 @@ branding:
 
 inputs:
   command:
-    description: "CLI subcommand to run (validate, inspect, anomalies, forecast, diff, tags, normalize, dashboard)."
+    description: "CLI subcommand to run (run, validate, inspect, anomalies, forecast, diff, tags, normalize, dashboard, fx)."
     required: false
     default: "validate"
   args:

@@ -5,18 +5,29 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB.svg)](pyproject.toml)
 [![Dependencies: zero](https://img.shields.io/badge/runtime%20deps-0-success.svg)](pyproject.toml)
 
-Zero-dependency, offline-first CLI suite for **FinOps FOCUS** billing exports (CSV, JSON, and NDJSON/JSONL): schema validation, multi-cloud normalization, governance (config, forecasting, diffing, tag coverage), enterprise anomaly detection, SARIF/webhook integrations, and an air-gapped single-file HTML FinOps Command Center (`< 95 KB`).
+Zero-dependency, offline-first CLI suite for **FinOps FOCUS** billing exports (CSV, JSON, and NDJSON/JSONL): schema validation, multi-cloud normalization, multi-currency FX conversion, governance (config, forecasting, diffing, tag coverage), enterprise anomaly detection, SARIF/webhook integrations, and an air-gapped single-file HTML FinOps Command Center (`< 95 KB`).
 
-## Capabilities (`v0.3.1`)
+<p align="center">
+  <img src="assets/dashboard-dark.png" alt="focus-lint v0.4.0 FinOps Ledger (Dark Mode)" width="100%">
+</p>
+<details>
+  <summary>View Light Mode screenshot</summary>
+  <p align="center">
+    <img src="assets/dashboard-light.png" alt="focus-lint v0.4.0 FinOps Ledger (Light Mode)" width="100%">
+  </p>
+</details>
+
+## Capabilities (`v0.4.0`)
 
 - **One-command dashboard output:** Running `focus-lint`, `python -m focus_lint`, or `focus-lint run [file] [--open]` executes validation + anomaly detection and outputs `focus-dashboard.html` directly.
 - **Zero runtime dependencies:** Python 3.9+ standard library only.
-- **Constant-memory streaming (`validate`, `inspect`, `normalize`, `forecast`, `diff`, `tags`):** Row-by-row `iter_rows()` generator keeps peak memory at `0.05–0.18 MB` even at 100,000 rows (`normalize` runs at `8,078 rows/s` on 100k GCP rows via precomputed column indices).
+- **Live & offline multi-currency FX (`fx`, `--fx-live`, `--fx-rates`, `--base-currency`):** Convert mixed-currency billing exports across 160+ ISO-4217 currencies using exact `Decimal` cross-rates from keyless `open.er-api.com` (fallback: `frankfurter.app`, 12-hour local TTL cache) or offline JSON snapshots. Generated dashboards include an offline **Display Currency** switcher powered by `Intl.NumberFormat` (zero network calls inside HTML).
+- **Bounded O(1) validation & streaming (`--max-issues`):** Row-by-row `iter_rows()` plus a default `--max-issues 500` cap keeps peak memory at **`0.17 MB`** even on 100,000-row broken CSVs (down from `46.90 MB`) and **`0.85 MB`** on 10k-row SARIF output (down from `41.81 MB`), while still reporting exact total error/warning counts and a truncation summary (`--max-issues 0` for unlimited).
 - **Multi-cloud normalizer (`normalize`):** Auto-detects raw **GCP** (BigQuery Billing Export), **AWS** (CUR), and **Azure** (Cost Management) CSVs and writes canonical FOCUS v1.0 CSVs with formula-injection neutralization (`sanitize_cell()`).
 - **Governance (`init`, `forecast`, `diff`, `tags`):** `.focus-lint.json` tier presets (`individual`, `smb`, `enterprise`) with automatic discovery, 30-day run-rate forecasting vs budget, baseline/current deltas, and row/spend tag coverage.
-- **Enterprise anomaly detection (`anomalies`):** Day-of-week Median + MAD Modified Z-Score, non-usage isolation, materiality gate, finite-number policy guards, price-vs-volume attribution, cold-start detection, JSON policy suppressions (including date windows), and mixed-currency warnings.
-- **CI, Security & Alerting:** `--format github`, `--format sarif` (SARIF v2.1.0 for GitHub Code Scanning), `--format slack` (Block Kit), `--format discord` (Embeds), `--format markdown`, reusable `action.yml`, `.pre-commit-hooks.yaml`, and scheduled workflow templates.
-- **Air-gapped FinOps Ledger (`dashboard`):** 2-pass streaming HTML generator (`~64 KB`, strictly `< 95 KB` even on 365d × 500svc exports or hostile 1 MB cells) with strict CSP, `_safe_json()` XSS escaping, zero external assets, editorial graphite dark/light themes, asymmetric hero KPI layout, 3 SVG gauges, 6 interactive pure-SVG charts, what-if budget simulator, Executive/Engineer toggle, client-side CSV dropzone, formula-safe CSV export, URL-hash tab persistence, and `@media print` support.
+- **Enterprise anomaly detection (`anomalies`):** Day-of-week Median + MAD Modified Z-Score, non-usage isolation, materiality gate, finite-number policy guards, price-vs-volume attribution, cold-start detection, JSON policy suppressions (including date windows), and FX conversion warnings.
+- **CI, Security & Alerting:** `--format github`, `--format sarif` (SARIF v2.1.0 for GitHub Code Scanning), `--format slack` (Block Kit), `--format discord` (Embeds), `--format markdown`, reusable `action.yml`, `.pre-commit-hooks.yaml`, scheduled workflow templates, and OIDC PyPI Trusted Publishing (`.github/workflows/publish.yml`).
+- **Air-gapped FinOps Ledger (`dashboard`):** **Single-pass** streaming HTML generator (`~64–67 KB`, strictly `< 95 KB` even on 365d × 500svc exports or hostile 1 MB cells; **`1.17s`** for 50k rows, **2.6× faster** than v0.3.1's 2-pass `3.05s`) with strict CSP, `_safe_json()` XSS escaping, zero external assets, editorial graphite dark/light themes, asymmetric hero KPI layout, 3 SVG gauges, 6 interactive pure-SVG charts, what-if budget simulator, live FX currency switcher, Executive/Engineer toggle, client-side CSV dropzone, formula-safe CSV export, URL-hash tab persistence, and `@media print` support.
 
 ## Quickstart
 
@@ -28,8 +39,20 @@ focus-lint
 python -m focus_lint
 focus-lint run path/to/billing.csv --open
 
-# Schema validation, SARIF & PR annotations
+# Multi-currency FX conversion (live keyless fetch or offline snapshot)
+focus-lint fx --base USD --output fx_rates.json
+focus-lint inspect billing.csv --base-currency INR --fx-live
+focus-lint anomalies billing.csv --base-currency EUR --fx-rates examples/sample_fx_rates.json
+focus-lint dashboard examples/sample_enterprise_45d.csv \
+  --policy examples/sample_policy.json \
+  --fx-rates examples/sample_fx_rates.json \
+  --base-currency USD \
+  --output focus-dashboard.html
+
+# Schema validation (bounded O(1) memory), SARIF & PR annotations
 focus-lint validate examples/sample_valid_focus.csv
+focus-lint validate noisy.csv --max-issues 500
+focus-lint validate noisy.csv --max-issues 0            # unlimited
 focus-lint validate examples/sample_invalid_focus.csv --format github
 focus-lint validate examples/sample_valid_focus.csv --format sarif > focus.sarif
 
@@ -52,72 +75,62 @@ focus-lint anomalies examples/sample_enterprise_45d.csv --format slack
 focus-lint anomalies examples/sample_enterprise_45d.csv --format discord
 focus-lint anomalies examples/sample_enterprise_45d.csv --format sarif
 focus-lint anomalies examples/sample_enterprise_45d.csv --fail-on high
-
-# Air-gapped HTML FinOps Command Center
-focus-lint dashboard examples/sample_enterprise_45d.csv \
-  --policy examples/sample_policy.json \
-  --budget-usd 25000 \
-  --required-tags env,team \
-  --output focus-dashboard.html
 ```
+
+*Note:* `examples/sample_fx_rates.json` contains **synthetic sample rates** strictly for offline tests and demos (not live market rates). Pass `--fx-live` to fetch live ISO-4217 rates.
 
 Exit codes:
 - `0`: Passed / below failure threshold.
 - `1`: Validation failed, budget exceeded, tag coverage below threshold, or anomaly met `--fail-on`.
-- `2`: Missing file, unsupported format, malformed CSV/JSON/policy, unknown provider, or invalid CLI option.
+- `2`: Missing file, unsupported format, malformed CSV/JSON/policy/FX file, unknown provider, live FX network failure, or invalid CLI option.
 
-## Live Measured Benchmarks (`v0.3.0`)
+## Live Measured Improvements (`v0.3.1` → `v0.4.0`)
 
-Reproduce with:
+Measured live on Linux (Python 3.12.3, `time.perf_counter()` and `tracemalloc`):
+
+| Area | Scenario | `v0.3.1` | `v0.4.0` | Delta |
+| --- | --- | ---: | ---: | --- |
+| **FL-01** | `validate` 100k noisy rows (peak RAM) | `46.90 MB` (unbounded) | **`0.17 MB`** (`--max-issues 500`) | **275× lower** |
+| **FL-01** | `validate --format sarif` 10k noisy rows | `41.81 MB` / `4,942.5 KB` | **`0.85 MB` / `129.6 KB`** | **49× lower RAM** |
+| **FL-05** | `dashboard` 50k rows (wall, no tracemalloc) | `3.05s` (2-pass) | **`1.17s`** (1-pass + tag cache) | **2.6× faster (-61.6%)** |
+| **FL-05** | `dashboard` 50k rows (peak RAM / size) | `0.30 MB` / `61.4 KB` | **`0.26 MB` / `63.5 KB`** | `< 95 KB` budget |
+
+*Note:* `FL-01` `v0.3.1` baselines are from the external `v0.3.1` QA report (`Python 3.11.2`); `v0.4.0` `FL-01` metrics and both `v0.3.1`/`v0.4.0` `FL-05` wall times were measured locally on `Python 3.12.3` (`time.perf_counter()` + `tracemalloc`).
+
+Reproduce baseline scaling with:
 
 ```bash
 python3 scripts/benchmark.py --sizes 1000,10000,100000
 ```
 
-Measured live on Linux (Python 3.12.3, `time.perf_counter()` + `tracemalloc` active; synthetic multi-cloud CSVs generated by `scripts/benchmark.py`; `tracemalloc` adds overhead to wall-clock time):
-
-| Rows | Command | Runtime (ms) | Rows/s | Peak Memory (MB) | Output |
-| ---: | --- | ---: | ---: | ---: | --- |
-| 1,000 | `validate` | 151.4 | 6,605 | 0.08 | errors=0 |
-| 1,000 | `validate --format sarif` | 146.5 | 6,826 | 0.05 | SARIF 2.1.0 |
-| 1,000 | `inspect` | 58.2 | 17,182 | 0.05 | summary |
-| 1,000 | `anomalies` | 150.2 | 6,658 | 0.82 | found=1 |
-| 1,000 | `normalize` | 1,066.0 | 938 | 0.38 | GCP->FOCUS |
-| 1,000 | `dashboard` | 475.0 | 2,105 | 0.86 | 63.8 KB HTML |
-| 10,000 | `validate` | 1,594.6 | 6,271 | 0.05 | errors=0 |
-| 10,000 | `validate --format sarif` | 1,573.0 | 6,357 | 0.05 | SARIF 2.1.0 |
-| 10,000 | `inspect` | 630.2 | 15,868 | 0.05 | summary |
-| 10,000 | `anomalies` | 1,407.8 | 7,103 | 7.14 | found=1 |
-| 10,000 | `normalize` | 9,217.8 | 1,085 | 0.19 | GCP->FOCUS |
-| 10,000 | `dashboard` | 4,068.5 | 2,458 | 7.19 | 64.2 KB HTML |
-| 100,000 | `validate` | 14,488.5 | 6,902 | 0.05 | errors=0 |
-| 100,000 | `validate --format sarif` | 14,526.1 | 6,884 | 0.05 | SARIF 2.1.0 |
-| 100,000 | `inspect` | 5,791.0 | 17,268 | 0.05 | summary |
-| 100,000 | `anomalies` | 14,521.4 | 6,886 | 71.31 | found=1 |
-| 100,000 | `normalize` | 89,895.3 | 1,112 | 0.19 | GCP->FOCUS |
-| 100,000 | `dashboard` | 41,188.0 | 2,428 | 71.35 | 64.4 KB HTML |
-
-*Note on `anomalies`/`dashboard` memory at 100k rows:* the synthetic benchmark generates 2,225 unique `(account, service)` series across 45 days (100k distinct `(series, date)` points). Real-world exports with lower series cardinality use proportionally less memory, while `validate`, `inspect`, `sarif`, and `normalize` stay flat at `0.05–0.19 MB`.
-
 ## Security Properties
 
 - Generated dashboards enforce `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">`.
+- Zero `fetch()` or network requests inside `focus-dashboard.html`; FX rates are fetched in Python only when `--fx-live` is explicitly passed and embedded safely via `_safe_json()`.
 - Embedded JSON is escaped via `_safe_json()` (`<` -> `\u003c`, `>` -> `\u003e`, `&` -> `\u0026`, U+2028/U+2029) to prevent `</script>` breakout XSS.
 - Zero external `http(s)` assets, web fonts, CDNs, or telemetry calls inside `focus-dashboard.html`.
 - CSV normalization and dashboard CSV exports neutralize formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
+## PyPI Publishing (OIDC Trusted Publisher)
+
+This repository includes [.github/workflows/publish.yml](.github/workflows/publish.yml) using `pypa/gh-action-pypi-publish@release/v1` (zero stored API tokens). To enable `pip install focus-lint`:
+1. On PyPI (`pypi.org/manage/account/publishing/`), register a pending Trusted Publisher for owner `Harish118726`, repo `focus-lint`, workflow `publish.yml`, environment `pypi`.
+2. Create GitHub environment `pypi` under repository **Settings → Environments**.
+3. Publish a GitHub Release to trigger the automated build, `twine check`, and upload.
+
 ## GitHub Action & Pre-commit
 
 ```yaml
-- uses: Harish118726/focus-lint@v0.3.0
+- uses: Harish118726/focus-lint@v0.4.0
   with:
     command: validate
-    args: billing/export.csv --format sarif --strict
+    args: billing/export.csv --format sarif --strict --max-issues 500
 ```
 
 See reusable templates:
 - [action.yml](action.yml)
 - [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
+- [.github/workflows/publish.yml](.github/workflows/publish.yml)
 - [.github/workflows/example-weekly-finops.yml](.github/workflows/example-weekly-finops.yml)
 - [.github/workflows/example-dashboard-pages.yml](.github/workflows/example-dashboard-pages.yml)
 

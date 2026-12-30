@@ -1,0 +1,28 @@
+{
+  "base": "USD",
+  "date": "2026-12-30",
+  "source": "synthetic-fixture",
+  "provider": "offline-sample (NOT live market rates; pass --fx-live for live rates)",
+  "rates": {
+    "AED": 3.6725,
+    "AUD": 1.54,
+    "BRL": 5.8,
+    "CAD": 1.39,
+    "CHF": 0.88,
+    "CNY": 7.25,
+    "EUR": 0.92,
+    "GBP": 0.79,
+    "HKD": 7.78,
+    "INR": 84.5,
+    "JPY": 152.0,
+    "KRW": 1390.0,
+    "MXN": 20.1,
+    "NOK": 10.95,
+    "NZD": 1.68,
+    "PLN": 4.02,
+    "SEK": 10.7,
+    "SGD": 1.34,
+    "USD": 1.0,
+    "ZAR": 18.2
+  }
+}

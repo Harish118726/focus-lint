@@ -28,6 +28,7 @@ _RULE_DESCRIPTIONS: dict[str, str] = {
     "zscore_spike": "Z-Score cost spike detected.",
     "flat_baseline_break": "Cost rose sharply above a zero-variance historical baseline.",
     "new_entity": "Newly observed entity spend exceeded the cold-start threshold.",
+    "issues_truncated": "Additional validation issues were omitted due to the --max-issues cap.",
 }
 
 
@@ -89,6 +90,31 @@ def validation_report_to_sarif(report: ValidationReport, version: str) -> dict[s
                         "physicalLocation": {
                             "artifactLocation": {"uri": uri},
                             "region": {"startLine": start_line},
+                        }
+                    }
+                ],
+            }
+        )
+
+    if report.truncated_issues > 0:
+        trunc_rule = "issues_truncated"
+        rules_map.setdefault(trunc_rule, _rule_entry(trunc_rule, "warning"))
+        results.append(
+            {
+                "ruleId": trunc_rule,
+                "level": "warning",
+                "message": {
+                    "text": (
+                        f"{report.truncated_issues} additional validation issue(s) omitted "
+                        f"due to --max-issues cap (total errors={report.error_count}, "
+                        f"warnings={report.warning_count})."
+                    )
+                },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": uri},
+                            "region": {"startLine": 1},
                         }
                     }
                 ],

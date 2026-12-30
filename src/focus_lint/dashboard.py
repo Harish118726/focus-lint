@@ -8,7 +8,13 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from focus_lint.anomalies import detect_anomalies
+from focus_lint.anomalies import (
+    DEFAULT_GROUP_BY,
+    _as_non_negative_float,
+    _load_policy,
+    score_anomalies_from_aggregates,
+)
+from focus_lint.fx import FxRates, convert_amount
 from focus_lint.governance import parse_tags_dict
 from focus_lint.validator import (
     RECOMMENDED_COLUMNS,
@@ -22,7 +28,7 @@ from focus_lint.validator import (
 CSP_CONTENT = (
     "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';"
 )
-_MAX_CUBE_ROWS = 900
+_MAX_CUBE_ROWS = 800
 _MAX_STR_LEN = 64
 _MAX_RES_LEN = 96
 
@@ -47,16 +53,18 @@ def _safe_json(data: Any) -> str:
     )
 
 
-def _extract_date_str(raw: Any) -> str | None:
+def _extract_date_pair(raw: Any) -> tuple[date, str] | None:
     text = str(raw if raw is not None else "").strip()
     if not text:
         return None
     dt = _parse_iso(text)
     if dt is not None:
-        return dt.date().isoformat()
+        d = dt.date()
+        return d, d.isoformat()
     if len(text) >= 10:
         try:
-            return date.fromisoformat(text[:10]).isoformat()
+            d = date.fromisoformat(text[:10])
+            return d, d.isoformat()
         except ValueError:
             return None
     return None
@@ -79,11 +87,26 @@ def _single_pass_summary(
     metric: str = "EffectiveCost",
     required_tags: tuple[str, ...] = ("env", "team"),
     budget_usd: float | None = None,
+    policy_path: str | Path | None = None,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> dict[str, Any]:
-    """Scan a FOCUS export once in O(1) memory and build compact dashboard aggregates."""
+    """Scan a FOCUS export once in O(1) memory for both dashboard metrics and anomaly detection."""
     columns = _read_csv_columns(path) if path.suffix.lower() == ".csv" else []
     req_tags = tuple(_trunc(t, 32) for t in required_tags if t.strip()) or ("env", "team")
+    policy = _load_policy(policy_path)
+    threshold = _as_non_negative_float("threshold", policy.get("threshold", 3.5))
+    min_delta_usd = _as_non_negative_float("min_delta_usd", policy.get("min_delta_usd", 50.0))
+    min_pct_change = _as_non_negative_float("min_pct_change", policy.get("min_pct_change", 20.0))
+    min_new_entity_usd = _as_non_negative_float(
+        "min_new_entity_usd", policy.get("min_new_entity_usd", 25.0)
+    )
+    suppressions = list(policy.get("suppressions", []))
+
     zero = Decimal(0)
+    target_curr = (base_currency or (fx.base if fx is not None else "")).upper() or None
+    date_cache: dict[str, tuple[date, str] | None] = {}
+    tag_cache: dict[str, dict[str, str]] = {}
 
     seen_cols: dict[str, None] = dict.fromkeys(columns)
     row_count = 0
@@ -97,6 +120,7 @@ def _single_pass_summary(
     total_credits = zero
     total_taxes = zero
     currencies: set[str] = set()
+    unconverted: set[str] = set()
 
     # Rollup cube tracks BOTH EffectiveCost and BilledCost per slice:
     # (date, provider, service, is_usage) -> [metric_effective, billed]
@@ -115,40 +139,67 @@ def _single_pass_summary(
     providers: set[str] = set()
     services: set[str] = set()
 
+    # Fused anomaly aggregation state (eliminates second CSV pass — FL-05)
+    anom_daily_cost: dict[tuple[str, ...], dict[date, Decimal]] = {}
+    anom_daily_qty: dict[tuple[str, ...], dict[date, Decimal]] = {}
+    anom_group_units: dict[tuple[str, ...], set[str]] = {}
+    anom_daily_resources: dict[tuple[str, ...], dict[date, dict[str, Decimal]]] = {}
+    anom_dates: set[date] = set()
+    anom_rows_used = 0
+    anom_rows_excluded = 0
+    metric_present = (not columns) or (metric in columns)
+    is_effective = metric == "EffectiveCost"
+
     for row in iter_rows(path):
         row_count += 1
         if not columns:
             for k in row:
                 seen_cols.setdefault(k, None)
+            if row_count == 1:
+                metric_present = metric in row
 
-        cat = _trunc(row.get("ChargeCategory") or "Unknown", 32) or "Unknown"
-        is_usage = 1 if cat == "Usage" else 0
-        prov = _trunc(row.get("ProviderName") or "Unknown", _MAX_STR_LEN) or "Unknown"
-        svc = _trunc(row.get("ServiceName") or "Unknown", _MAX_STR_LEN) or "Unknown"
-        res_id = _trunc(row.get("ResourceId") or "", _MAX_RES_LEN)
-        region = str(row.get("RegionId") or "").strip()
+        cat_raw = str(
+            row.get("ChargeCategory") if row.get("ChargeCategory") is not None else ""
+        ).strip()
+        cat = _trunc(cat_raw or "Unknown", 32) or "Unknown"
+        is_usage = 1 if cat_raw == "Usage" else 0
+        prov_raw = str(row.get("ProviderName") or "").strip()
+        svc_raw = str(row.get("ServiceName") or "").strip()
+        res_raw = str(row.get("ResourceId") or "").strip()
+        sub_raw = str(row.get("SubAccountId") or "").strip()
+        region_raw = str(row.get("RegionId") or "").strip()
+        prov = _trunc(prov_raw or "Unknown", _MAX_STR_LEN) or "Unknown"
+        svc = _trunc(svc_raw or "Unknown", _MAX_STR_LEN) or "Unknown"
+        res_id = _trunc(res_raw, _MAX_RES_LEN)
         curr = _trunc(row.get("BillingCurrency") or "", 12)
         if curr:
             currencies.add(curr)
-        if not region:
+        if not region_raw:
             missing_region_rows += 1
-        if not res_id:
+        if not res_raw:
             missing_resource_rows += 1
 
         billed_dec = _parse_decimal(row.get("BilledCost"))
         eff_dec = _parse_decimal(row.get("EffectiveCost"))
         if billed_dec is None or eff_dec is None:
             invalid_cost_rows += 1
+        raw_metric_dec = eff_dec if is_effective else billed_dec
         billed = billed_dec or zero
         eff = eff_dec or zero
-        metric_val = eff if metric == "EffectiveCost" else billed
 
+        if target_curr and curr:
+            billed, ok_b = convert_amount(billed, curr, target_curr, fx)
+            eff, ok_e = convert_amount(eff, curr, target_curr, fx)
+            if not (ok_b and ok_e):
+                unconverted.add(curr)
+
+        metric_val = eff if is_effective else billed
         total_billed += billed
         total_effective += eff
-        if cat == "Credit":
+        if cat_raw == "Credit":
             credit_rows += 1
             total_credits += abs(metric_val) if metric_val < 0 else metric_val
-        elif cat == "Tax":
+        elif cat_raw == "Tax":
             tax_rows += 1
             total_taxes += metric_val
 
@@ -160,11 +211,20 @@ def _single_pass_summary(
             cat_entry[1] += billed
             cat_entry[2] += eff
 
-        d_str = _extract_date_str(row.get("ChargePeriodStart")) or ""
-        if d_str:
+        d_raw = row.get("ChargePeriodStart")
+        d_key = str(d_raw if d_raw is not None else "")
+        if d_key in date_cache:
+            d_pair = date_cache[d_key]
+        else:
+            d_pair = _extract_date_pair(d_key)
+            if len(date_cache) < 4096:
+                date_cache[d_key] = d_pair
+
+        providers.add(prov)
+        services.add(svc)
+        if d_pair is not None:
+            dt_obj, d_str = d_pair
             all_dates.add(d_str)
-            providers.add(prov)
-            services.add(svc)
             ck = (d_str, prov, svc, is_usage)
             ce = cube.get(ck)
             if ce is None:
@@ -173,15 +233,17 @@ def _single_pass_summary(
                 ce[0] += metric_val
                 ce[1] += billed
         else:
-            providers.add(prov)
-            services.add(svc)
+            dt_obj = None
 
+        qty_dec = _parse_decimal(row.get("ConsumedQuantity"))
         if is_usage:
             target_res = res_id or svc
             rk = (target_res, prov, svc)
             by_resource[rk] = by_resource.get(rk, zero) + metric_val
-            qty_dec = _parse_decimal(row.get("ConsumedQuantity"))
-            unit = _trunc(row.get("ConsumedUnit") or "Units", 24) or "Units"
+            unit_raw = str(
+                row.get("ConsumedUnit") if row.get("ConsumedUnit") is not None else ""
+            ).strip()
+            unit = _trunc(unit_raw or "Units", 24) or "Units"
             if qty_dec is not None and qty_dec > 0:
                 uk = (prov, svc, unit)
                 ue = by_usage_qty.get(uk)
@@ -191,10 +253,40 @@ def _single_pass_summary(
                     ue[0] += qty_dec
                     ue[1] += metric_val
 
+        # Fused anomaly aggregation (matches detect_anomalies defaults: Usage-only)
+        if metric_present:
+            if cat_raw and cat_raw != "Usage":
+                anom_rows_excluded += 1
+            elif dt_obj is not None and raw_metric_dec is not None:
+                anom_rows_used += 1
+                anom_dates.add(dt_obj)
+                akey = (prov_raw, svc_raw, sub_raw, region_raw)
+                cm = anom_daily_cost.setdefault(akey, {})
+                cm[dt_obj] = cm.get(dt_obj, zero) + metric_val
+                if qty_dec is not None:
+                    qm = anom_daily_qty.setdefault(akey, {})
+                    qm[dt_obj] = qm.get(dt_obj, zero) + qty_dec
+                    unit_raw = str(
+                        row.get("ConsumedUnit") if row.get("ConsumedUnit") is not None else ""
+                    ).strip()
+                    if unit_raw:
+                        anom_group_units.setdefault(akey, set()).add(unit_raw)
+                if res_raw:
+                    rm = anom_daily_resources.setdefault(akey, {}).setdefault(dt_obj, {})
+                    rm[res_raw] = rm.get(res_raw, zero) + metric_val
+
         spend_w = metric_val if metric_val > 0 else zero
         total_pos_spend += spend_w
-        tags = parse_tags_dict(row.get("Tags"))
-        tags_lower = {k.lower(): v for k, v in tags.items()}
+        raw_tags = row.get("Tags")
+        if isinstance(raw_tags, str):
+            tags_lower = tag_cache.get(raw_tags)
+            if tags_lower is None:
+                parsed = parse_tags_dict(raw_tags)
+                tags_lower = {k.lower(): v for k, v in parsed.items()}
+                if len(tag_cache) < 2048:
+                    tag_cache[raw_tags] = tags_lower
+        else:
+            tags_lower = {k.lower(): v for k, v in parse_tags_dict(raw_tags).items()}
         all_present = True
         for tag in req_tags:
             if tags_lower.get(tag.lower(), ""):
@@ -245,12 +337,21 @@ def _single_pass_summary(
                 "target": "hygiene",
             }
         )
-    if len(currencies) > 1:
+    if len(currencies) > 1 and fx is None:
         score -= 8
         deductions.append(
             {
                 "label": f"Mixed currencies ({', '.join(sorted(currencies))})",
                 "points": 8,
+                "target": "hygiene",
+            }
+        )
+    elif unconverted:
+        score -= 6
+        deductions.append(
+            {
+                "label": f"Unconverted FX ({', '.join(sorted(unconverted))})",
+                "points": 6,
                 "target": "hygiene",
             }
         )
@@ -349,17 +450,61 @@ def _single_pass_summary(
     default_budget = budget_usd
     if default_budget is None:
         days = max(1, len(sorted_dates))
-        daily_base = float(total_effective if metric == "EffectiveCost" else total_billed) / days
+        daily_base = float(total_effective if is_effective else total_billed) / days
         default_budget = (
             round(max(1000.0, daily_base * 30 * 1.15), -2) if daily_base > 0 else 1000.0
         )
+
+    sorted_currencies = sorted(currencies) or ["USD"]
+    resolved_base = target_curr or (sorted_currencies[0] if len(sorted_currencies) == 1 else "USD")
+    if fx is not None:
+        fx_payload = fx.compact_dict()
+        # Keep display base consistent with converted rows.
+        fx_payload["display_base"] = resolved_base
+    else:
+        fx_payload = {
+            "base": resolved_base,
+            "display_base": resolved_base,
+            "date": "",
+            "source": "native",
+            "provider": "",
+            "rates": {resolved_base: 1.0},
+        }
+
+    anom_report = score_anomalies_from_aggregates(
+        path=str(path),
+        metric=metric,
+        group_by=DEFAULT_GROUP_BY,
+        method="mad",
+        threshold=threshold,
+        min_delta_usd=min_delta_usd,
+        min_pct_change=min_pct_change,
+        min_new_entity_usd=min_new_entity_usd,
+        lookback_days=1,
+        min_history_samples=4,
+        suppressions=suppressions,
+        daily_cost=anom_daily_cost,
+        daily_qty=anom_daily_qty,
+        group_units=anom_group_units,
+        daily_resources=anom_daily_resources,
+        all_dates=anom_dates,
+        currencies=currencies,
+        rows_scanned=row_count,
+        rows_used=anom_rows_used,
+        rows_excluded_non_usage=anom_rows_excluded,
+        base_currency=resolved_base if (fx is not None or base_currency) else None,
+        fx=fx,
+        unconverted_currencies=unconverted,
+    )
 
     return {
         "source": _trunc(path.name, _MAX_STR_LEN),
         "metric": metric,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "row_count": row_count,
-        "currencies": sorted(currencies) or ["USD"],
+        "currencies": sorted_currencies,
+        "base_currency": resolved_base,
+        "fx": fx_payload,
         "dates": sorted_dates,
         "providers": sorted_provs,
         "services": sorted_svcs,
@@ -407,6 +552,8 @@ def _single_pass_summary(
             "credit_rows": credit_rows,
             "tax_rows": tax_rows,
         },
+        "suppressed_count": anom_report.suppressed_count,
+        "anomalies": [_sanitize_anomaly_dict(a.to_dict()) for a in anom_report.anomalies],
     }
 
 
@@ -549,6 +696,7 @@ body.view-exec .exec-hide{display:none!important}
       <div class="meta" id="metaLine"></div>
     </div>
     <div class="hdr-actions">
+      <select id="currSel" aria-label="Display currency" title="Display currency"></select>
       <div class="seg" role="group" aria-label="View mode">
         <button id="viewEng" class="active" type="button">Engineer</button>
         <button id="viewExec" type="button">Executive</button>
@@ -696,7 +844,7 @@ body.view-exec .exec-hide{display:none!important}
   <section id="tab-anomalies" class="panel" role="tabpanel">
     <div class="card">
       <div class="card-hdr">
-        <h2>Anomaly score vs dollar impact</h2>
+        <h2>Anomaly score vs cost impact</h2>
         <div class="chips" id="scatterLegend">
           <span class="chip" data-drv="volume">volume</span>
           <span class="chip" data-drv="unit_price">unit_price</span>
@@ -751,14 +899,36 @@ body.view-exec .exec-hide{display:none!important}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const safeCell=v=>{const s=String(v??"");return /^[=+\-@\t\r]/.test(s)?"'"+s:s;};
-const fmt$=v=>{const n=+v||0,a=Math.abs(n);return (n<0?"-":"")+"$"+a.toLocaleString("en-US",{minimumFractionDigits:a>0&&a<100?2:0,maximumFractionDigits:a>0&&a<100?2:0});};
 const fmtPct=v=>v==null?"n/a":(v>0?"+":"")+Number(v).toFixed(1)+"%";
 const pColors=["var(--s0)","var(--s1)","var(--s2)","var(--s3)","var(--s4)"];
 const drvColor={volume:"var(--pri)",unit_price:"var(--warn)",mixed:"var(--crit)",unknown:"var(--slate)"};
 const sevRank={CRITICAL:4,HIGH:3,MEDIUM:2,LOW:1};
-
+const zeroDec=new Set(["BIF","CLP","DJF","GNF","ISK","JPY","KMF","KRW","PYG","RWF","UGX","VND","VUV","XAF","XOF","XPF"]);
+const fmtCache=new Map();
 let DATA=JSON.parse($("rawData").textContent);
-let st={range:0,prov:"",svc:"",cat:"usage",trend:"total",donut:"provider",sev:"",drv:"",search:"",sortCol:"sev",sortDir:-1,openKey:null,disc:0,budget:DATA.budget_usd||1000,view:"eng"};
+const baseCurr=(DATA.fx&&DATA.fx.display_base)||DATA.base_currency||(DATA.currencies&&DATA.currencies[0])||"USD";
+let st={range:0,prov:"",svc:"",cat:"usage",trend:"total",donut:"provider",sev:"",drv:"",search:"",sortCol:"sev",sortDir:-1,openKey:null,disc:0,budget:DATA.budget_usd||1000,view:"eng",curr:baseCurr};
+function fxFactor(){
+  const fx=DATA.fx||{};
+  if(!fx.rates||st.curr===baseCurr)return 1;
+  const srcR=fx.rates[baseCurr]||fx.rates[fx.base]||1;
+  const dstR=fx.rates[st.curr];
+  if(!srcR||!dstR)return 1;
+  return dstR/srcR;
+}
+function fxVal(v){return (+v||0)*fxFactor();}
+function fmt$(v){
+  const n=fxVal(v),a=Math.abs(n),c=st.curr||"USD";
+  const dec=zeroDec.has(c)?0:(a>0&&a<100?2:0);
+  const key=c+":"+dec;
+  let nf=fmtCache.get(key);
+  if(!nf){
+    try{nf=new Intl.NumberFormat("en-US",{style:"currency",currency:c,minimumFractionDigits:dec,maximumFractionDigits:dec});}
+    catch(_e){nf={format:x=>c+" "+x.toLocaleString("en-US",{minimumFractionDigits:dec,maximumFractionDigits:dec})};}
+    fmtCache.set(key,nf);
+  }
+  return nf.format(n);
+}
 
 const tip=$("tip");
 function showTip(ev,html){tip.innerHTML=html;tip.style.display="block";tip.style.left=Math.min(window.innerWidth-296,ev.clientX+14)+"px";tip.style.top=Math.min(window.innerHeight-96,ev.clientY+14)+"px";}
@@ -837,7 +1007,22 @@ function arcGauge(pct,label,color,semi){
 }
 
 function buildFilters(){
-  $("metaLine").innerHTML=[`v${esc(DATA.version)}`,esc(DATA.source),`${DATA.row_count.toLocaleString()} rows`,esc(DATA.currencies.join(", "))].map(x=>`<span>${x}</span>`).join("");
+  const fx=DATA.fx||{};
+  const fxLbl=fx.source&&fx.source!=="native"?`FX: ${esc(fx.source)}${fx.date?" "+esc(fx.date):""}`:`${esc(DATA.currencies.join(", "))}`;
+  const meta=[`v${esc(DATA.version)}`,esc(DATA.source),`${DATA.row_count.toLocaleString()} rows`,fxLbl];
+  if(st.curr!==baseCurr)meta.push(`${esc(baseCurr)} &rarr; ${esc(st.curr)}`);
+  $("metaLine").innerHTML=meta.map(x=>`<span>${x}</span>`).join("");
+  const csel=$("currSel");
+  const cKeys=fx.rates?Object.keys(fx.rates).sort():[baseCurr];
+  if(!cKeys.includes(st.curr))st.curr=baseCurr;
+  const sig=cKeys.join(",");
+  if(csel.dataset.sig!==sig){
+    csel.innerHTML=cKeys.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join("");
+    csel.dataset.sig=sig;
+  }
+  csel.value=st.curr;
+  csel.disabled=cKeys.length<=1;
+  csel.title=fx.source&&fx.source!=="native"?`Display currency (${fx.source} ${fx.date||""})`:"Pass --fx-live or --fx-rates to enable multi-currency switching";
   const pp=$("provPills");pp.innerHTML="";
   DATA.providers.slice(0,5).forEach(p=>{
     const b=document.createElement("button");b.type="button";b.textContent=p;b.className=st.prov===p?"active":"";
@@ -972,7 +1157,7 @@ function render(){
 }
 
 function renderTrend(dates,vals,dailyProv,anoms){
-  const W=720,H=236,pl=58,pr=64,pt=18,pb=28,pw=W-pl-pr,ph=H-pt-pb;
+  const W=720,H=236,pl=72,pr=64,pt=18,pb=28,pw=W-pl-pr,ph=H-pt-pb;
   if(!dates.length){$("trendChart").innerHTML='<div class="empty">No dates available.</div>';return;}
   const fcCount=st.trend==="total"&&dates.length>=2?7:0;
   const reg=linReg(vals);
@@ -1103,11 +1288,11 @@ function renderDriversTables(){
 }
 
 function renderScatter(anoms){
-  const W=720,H=224,pl=64,pr=36,pt=24,pb=40,pw=W-pl-pr,ph=H-pt-pb;
+  const W=720,H=224,pl=76,pr=36,pt=24,pb=40,pw=W-pl-pr,ph=H-pt-pb;
   if(!anoms.length){$("scatterChart").innerHTML='<div class="empty">No anomalies in selection.</div>';return;}
   const mxS=Math.max(...anoms.map(a=>a.score),10)*1.08,mxD=Math.max(...anoms.map(a=>a.delta_usd),100)*1.12;
   const xAt=s=>pl+(s/mxS)*pw,yAt=d=>pt+ph-(d/mxD)*ph;
-  let svg=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Anomaly score vs dollar impact">`;
+  let svg=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Anomaly score vs cost impact">`;
   for(let g=0;g<=3;g++){const gv=mxD*g/3,y=yAt(gv);svg+=`<line x1="${pl}" y1="${y}" x2="${W-pr}" y2="${y}" stroke="var(--hair)"/><text x="${pl-8}" y="${y+3.5}" text-anchor="end" fill="var(--dim)" font-size="10" class="num">${fmt$(gv)}</text>`;}
   for(let g=0;g<=4;g++){const sv=mxS*g/4,x=xAt(sv);svg+=`<text x="${x}" y="${pt+ph+16}" text-anchor="middle" fill="var(--dim)" font-size="10" class="num">${sv.toFixed(0)}</text>`;}
   svg+=`<text x="${pl+pw/2}" y="${H-6}" text-anchor="middle" fill="var(--mut)" font-size="11">Anomaly score</text>`;
@@ -1160,7 +1345,7 @@ function renderHygiene(){
   const hy=DATA.hygiene;
   $("schemaAudit").innerHTML=`<div class="kpi-sub"><span>Required columns <strong class="num">${hy.required_present}/${hy.required_total}</strong></span><span>Recommended <strong class="num">${hy.recommended_present}/${hy.recommended_total}</strong></span></div><div class="chips" style="margin-top:10px">${hy.missing_required.map(c=>`<span class="chip crit" style="cursor:default">Missing req: ${esc(c)}</span>`).join("")}${hy.missing_recommended.map(c=>`<span class="chip high" style="cursor:default">Missing rec: ${esc(c)}</span>`).join("")}${!hy.missing_required.length&&!hy.missing_recommended.length?'<span class="chip ok" style="cursor:default">All 19 FOCUS columns present</span>':""}</div>`;
   $("catRecon").innerHTML=`<table><thead><tr><th>Category</th><th class="r">Rows</th><th class="r">Billed</th><th class="r">Effective</th></tr></thead><tbody>${DATA.categories.map(c=>`<tr><td>${esc(c.cat)}</td><td class="r num">${c.rows.toLocaleString()}</td><td class="r num">${fmt$(c.billed)}</td><td class="r num">${fmt$(c.effective)}</td></tr>`).join("")}</tbody></table>`;
-  $("dqCounters").innerHTML=`<table><tbody><tr><td>Invalid cost rows</td><td class="r num ${hy.invalid_cost_rows?"neg":"pos"}">${hy.invalid_cost_rows.toLocaleString()}</td></tr><tr><td>Missing RegionId rows</td><td class="r num">${hy.missing_region_rows.toLocaleString()}</td></tr><tr><td>Missing ResourceId rows</td><td class="r num">${hy.missing_resource_rows.toLocaleString()}</td></tr><tr><td>Credit rows</td><td class="r num">${hy.credit_rows.toLocaleString()}</td></tr><tr><td>Tax rows</td><td class="r num">${hy.tax_rows.toLocaleString()}</td></tr><tr><td>Currencies</td><td class="r mono">${esc(DATA.currencies.join(", "))}</td></tr></tbody></table>`;
+  $("dqCounters").innerHTML=`<table><tbody><tr><td>Invalid cost rows</td><td class="r num ${hy.invalid_cost_rows?"neg":"pos"}">${hy.invalid_cost_rows.toLocaleString()}</td></tr><tr><td>Missing RegionId rows</td><td class="r num">${hy.missing_region_rows.toLocaleString()}</td></tr><tr><td>Missing ResourceId rows</td><td class="r num">${hy.missing_resource_rows.toLocaleString()}</td></tr><tr><td>Credit rows</td><td class="r num">${hy.credit_rows.toLocaleString()}</td></tr><tr><td>Tax rows</td><td class="r num">${hy.tax_rows.toLocaleString()}</td></tr><tr><td>Source currencies</td><td class="r mono">${esc(DATA.currencies.join(", "))}</td></tr><tr><td>Display currency</td><td class="r mono">${esc(st.curr)}</td></tr></tbody></table>`;
   const up=DATA.tags.untagged_by_provider;
   $("untaggedProv").innerHTML=up.length?`<table><thead><tr><th>Provider</th><th class="r">Untagged spend</th></tr></thead><tbody>${up.map(u=>`<tr><td>${esc(u.provider)}</td><td class="r num">${fmt$(u.usd)}</td></tr>`).join("")}</tbody></table>`:'<div class="empty">All spend is tagged.</div>';
 }
@@ -1199,6 +1384,7 @@ function loadLocalCSV(text,name){
   st.prov="";st.svc="";st.range=0;render();
 }
 
+$("currSel").onchange=e=>{st.curr=e.target.value;render();};
 $("rangeSeg").querySelectorAll("button").forEach(b=>b.onclick=()=>{st.range=+b.dataset.r;$("rangeSeg").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));render();});
 $("catSeg").querySelectorAll("button").forEach(b=>b.onclick=()=>{st.cat=b.dataset.c;$("catSeg").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));render();});
 $("trendMode").querySelectorAll("button").forEach(b=>b.onclick=()=>{st.trend=b.dataset.m;$("trendMode").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));render();});
@@ -1206,18 +1392,19 @@ $("donutMode").querySelectorAll("button").forEach(b=>b.onclick=()=>{st.donut=b.d
 $("svcSel").onchange=e=>{st.svc=e.target.value;render();};
 $("anomSearch").oninput=e=>{st.search=e.target.value;renderAnomTable(filteredAnoms());};
 $("scatterLegend").querySelectorAll("[data-drv]").forEach(el=>el.onclick=()=>{st.drv=st.drv===el.dataset.drv?"":el.dataset.drv;render();});
-$("resetBtn").onclick=()=>{st.range=0;st.prov="";st.svc="";st.cat="usage";st.sev="";st.drv="";st.search="";$("anomSearch").value="";$("rangeSeg").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x.dataset.r==="0"));$("catSeg").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x.dataset.c==="usage"));render();};
+$("resetBtn").onclick=()=>{st.range=0;st.prov="";st.svc="";st.cat="usage";st.sev="";st.drv="";st.search="";st.curr=baseCurr;$("anomSearch").value="";$("rangeSeg").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x.dataset.r==="0"));$("catSeg").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x.dataset.c==="usage"));render();};
 $("simBudget").oninput=e=>{st.budget=+e.target.value;render();};
 $("simDisc").oninput=e=>{st.disc=+e.target.value;render();};
 
 $("dlCsvBtn").onclick=()=>{
-  const lines=[["Date","Provider","Service","Category","EffectiveCost","BilledCost"].join(",")];
-  filteredRows().forEach(([di,pi,si,u,ev,bv])=>lines.push([DATA.dates[di],safeCell(DATA.providers[pi]),safeCell(DATA.services[si]),u?"Usage":"Non-Usage",ev,bv].map(x=>`"${String(x).replace(/"/g,'""')}"`).join(",")));
+  const mult=fxFactor(),dec=zeroDec.has(st.curr)?0:2;
+  const lines=[["Date","Provider","Service","Category","Currency","EffectiveCost","BilledCost"].join(",")];
+  filteredRows().forEach(([di,pi,si,u,ev,bv])=>lines.push([DATA.dates[di],safeCell(DATA.providers[pi]),safeCell(DATA.services[si]),u?"Usage":"Non-Usage",st.curr,(ev*mult).toFixed(dec),(bv*mult).toFixed(dec)].map(x=>`"${String(x).replace(/"/g,'""')}"`).join(",")));
   const blob=new Blob([lines.join("\n")],{type:"text/csv;charset=utf-8"});
-  const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="focus-lint-export.csv";a.click();URL.revokeObjectURL(url);
+  const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=`focus-lint-export-${st.curr.toLowerCase()}.csv`;a.click();URL.revokeObjectURL(url);
 };
 $("cpMdBtn").onclick=()=>{
-  const md=`# FinOps Brief (${DATA.source})\n- Rows: ${DATA.row_count.toLocaleString()}\n- Effective spend: ${fmt$(DATA.total_effective)}\n- Billed cost: ${fmt$(DATA.total_billed)}\n- Anomalies: ${DATA.anomalies.length} (suppressed: ${DATA.suppressed_count})\n- Tag coverage: ${DATA.tags.spend_pct}%\n- Hygiene score: ${DATA.hygiene.score}/100\n`;
+  const md=`# FinOps Brief (${DATA.source}, ${st.curr})\n- Rows: ${DATA.row_count.toLocaleString()}\n- Effective spend: ${fmt$(DATA.total_effective)}\n- Billed cost: ${fmt$(DATA.total_billed)}\n- Anomalies: ${DATA.anomalies.length} (suppressed: ${DATA.suppressed_count})\n- Tag coverage: ${DATA.tags.spend_pct}%\n- Hygiene score: ${DATA.hygiene.score}/100\n`;
   navigator.clipboard&&navigator.clipboard.writeText(md);$("cpMdBtn").textContent="Copied";setTimeout(()=>$("cpMdBtn").textContent="Copy brief",1200);
 };
 $("cpJsonBtn").onclick=()=>{
@@ -1252,8 +1439,10 @@ def build_dashboard_html(
     policy_path: str | Path | None = None,
     budget_usd: float | None = None,
     required_tags: tuple[str, ...] = ("env", "team"),
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> str:
-    """Build an air-gapped HTML FinOps Command Center in exactly 2 streaming passes."""
+    """Build an air-gapped HTML FinOps Command Center in a single streaming pass."""
     from focus_lint import __version__
 
     src = Path(input_path)
@@ -1262,15 +1451,11 @@ def build_dashboard_html(
         metric=metric,
         required_tags=required_tags,
         budget_usd=budget_usd,
-    )
-    anom_report = detect_anomalies(
-        src,
-        metric=metric,
         policy_path=policy_path,
+        base_currency=base_currency,
+        fx=fx,
     )
     summary["version"] = __version__
-    summary["suppressed_count"] = anom_report.suppressed_count
-    summary["anomalies"] = [_sanitize_anomaly_dict(a.to_dict()) for a in anom_report.anomalies]
 
     return _HTML_TEMPLATE.replace("__CSP__", CSP_CONTENT).replace("__DATA__", _safe_json(summary))
 
@@ -1282,6 +1467,8 @@ def write_dashboard(
     policy_path: str | Path | None = None,
     budget_usd: float | None = None,
     required_tags: tuple[str, ...] = ("env", "team"),
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> Path:
     """Write the generated air-gapped HTML dashboard to disk."""
     html = build_dashboard_html(
@@ -1290,6 +1477,8 @@ def write_dashboard(
         policy_path=policy_path,
         budget_usd=budget_usd,
         required_tags=required_tags,
+        base_currency=base_currency,
+        fx=fx,
     )
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
