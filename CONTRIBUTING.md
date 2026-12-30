@@ -1,6 +1,6 @@
 # Contributing to `focus-lint`
 
-Contributions are welcome — especially new FOCUS schema rules, provider mapping presets (GCP, AWS, Azure, OCI), anomaly detection improvements, and anonymized edge-case test fixtures.
+Contributions are welcome — especially new FOCUS schema rules, provider mapping presets (GCP, AWS, Azure, OCI), anomaly detection improvements, dashboard enhancements, and anonymized edge-case test fixtures.
 
 Please follow our [Code of Conduct](CODE_OF_CONDUCT.md) in all interactions.
 
@@ -19,23 +19,17 @@ pip install -e ".[dev]"
 Before opening a pull request, run:
 
 ```bash
-python3 -m compileall -q src tests benchmarks
-ruff check src tests benchmarks
-ruff format --check src tests benchmarks
+python3 -m compileall -q src tests scripts benchmarks
+ruff check src tests scripts benchmarks
+ruff format --check src tests scripts benchmarks
 pytest -v
-python3 benchmarks/benchmark_focus_lint.py --sizes 10000
+python3 scripts/benchmark.py --sizes 1000,10000
 ```
 
 ## Design Principles
 
 - **Zero runtime dependencies:** `src/focus_lint/` uses only the Python 3.9+ standard library.
-- **Offline & safe by default:** Never make network calls, require cloud credentials, or execute untrusted data.
+- **Air-gapped dashboards:** Zero external CDNs, fonts, JS/CSS libraries, or network calls. Target `< 95 KB`.
+- **Offline & safe by default:** Neutralize CSV formula injection (`sanitize_cell`) and escape embedded JSON (`_safe_json`).
 - **Anonymized fixtures only:** Never commit real cloud billing exports, account IDs, or resource secrets to `examples/` or `tests/`.
-- **Measured benchmarks only:** Never fabricate metrics, precision/recall scores, or throughput numbers.
-
-## Good First Contributions
-
-- Add new FOCUS v1.x column and enum checks in `src/focus_lint/validator.py`.
-- Add provider-specific normalization presets (GCP BigQuery export, AWS CUR, Azure Cost Management -> FOCUS).
-- Add anonymized multi-cloud sample exports under `examples/`.
-- Add SARIF output format (`--format sarif`) for GitHub Code Scanning.
+- **Measured benchmarks only:** Measure with `time.perf_counter()` and `tracemalloc`. Never fabricate metrics.

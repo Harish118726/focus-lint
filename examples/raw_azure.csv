@@ -1,0 +1,4 @@
+billingAccountId,billingPeriodStartDate,billingPeriodEndDate,subscriptionId,date,chargeType,consumedService,meterCategory,resourceLocation,resourceId,billingCurrencyCode,costInBillingCurrency,quantity,unitOfMeasure,pricingModel,tags
+az-acct-0001,2026-11-01,2026-12-01,sub-0000-aaaa,2026-11-10,Usage,Microsoft.ContainerService,AKS,eastus,/subscriptions/sub-0000/resourceGroups/rg-prod/aks-1,usd,160.40,80,Hours,OnDemand,"env=prod,team=platform"
+az-acct-0001,2026-11-01,2026-12-01,sub-0000-aaaa,2026-11-11,Usage,Microsoft.Storage,Storage,westus2,/subscriptions/sub-0000/resourceGroups/rg-data/sa1,USD,42.10,1200,GB-Month,OnDemand,"{""env"":""prod"",""team"":""data""}"
+az-acct-0001,2026-11-01,2026-12-01,sub-0000-aaaa,2026-11-12,Refund,Microsoft.Storage,Storage,westus2,/subscriptions/sub-0000/resourceGroups/rg-data/sa1,USD,-10.00,0,GB-Month,OnDemand,"env=prod,team=data"

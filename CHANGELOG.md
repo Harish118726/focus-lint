@@ -2,6 +2,26 @@
 
 All notable changes to `focus-lint` are documented in this file.
 
+## 0.3.0 (2026-12-30)
+
+### Streaming Scale, Governance & Zero-Cost Automation
+- Added constant-memory row-by-row generator `iter_rows()` for large CSV and NDJSON/JSONL exports and streamed `validate_file()`, `inspect_file()`, `detect_anomalies()`, `forecast_spend()`, `diff_exports()`, and `check_tag_coverage()`.
+- Added `sanitize_cell()` to neutralize CSV formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`).
+- Explicitly tracked `invalid_cost_rows` in validation and inspection reports and returned clean exit code `2` on missing files, malformed inputs, or invalid CLI options.
+- Added `focus-lint init --tier individual|smb|enterprise` (with `.focus-lint.json` auto-discovery), `focus-lint forecast --budget-usd`, `focus-lint diff`, and `focus-lint tags`.
+- Added `--format github` PR annotation output (`::error`/`::warning`) for both `validate` and `anomalies`.
+- Added reusable GitHub Action (`action.yml`), `.pre-commit-hooks.yaml`, `.github/workflows/example-weekly-finops.yml`, and `scripts/benchmark.py` (`time.perf_counter()` + `tracemalloc`).
+
+### Multi-Cloud Normalizer & SARIF v2.1.0
+- Added streaming `focus-lint normalize <raw.csv> --provider auto|gcp|aws|azure --output <focus.csv>` with header auto-detection, ISO-8601 timestamp and uppercase ISO-4217 currency normalization, `EffectiveCost` fallback, JSON/`k=v` tag conversion, and formula-injection sanitization.
+- Added anonymized sample fixtures: `examples/raw_gcp.csv`, `examples/raw_aws.csv`, and `examples/raw_azure.csv`.
+- Added `--format sarif` (**SARIF v2.1.0**) output for both `validate` and `anomalies`, compatible with `github/codeql-action/upload-sarif@v3`.
+
+### Webhooks, GitHub Pages & Air-Gapped FinOps Command Center
+- Added `--format slack` (Block Kit JSON) and `--format discord` (Embed JSON) webhook formatters for `focus-lint anomalies`.
+- Added `.github/workflows/example-dashboard-pages.yml` weekly static GitHub Pages publish template.
+- Added 2-pass streaming `focus-lint dashboard` generating an air-gapped, single-file HTML FinOps Command Center (`< 95 KB`) with strict CSP, `_safe_json()` XSS breakout escaping, zero external assets, graphite dark/light theme parity, sticky global filters, 4 tabs (`Overview`, `Drivers & Variance`, `Anomaly Triage`, `Hygiene & Governance`), 5 sparkline/bullet KPI cards, 3 pure-SVG gauges, anomaly impact bar, 6 interactive pure-SVG charts, what-if budget simulator, Executive/Engineer toggle, client-side CSV dropzone, formula-safe CSV export, copyable brief/JSON/CLI snippets, `@media print` layout, and keyboard shortcuts.
+
 ## 0.2.0 (2026-12-30)
 
 - Added `focus-lint anomalies` enterprise FinOps anomaly detection engine (zero runtime dependencies, Python 3.9+ stdlib only).
