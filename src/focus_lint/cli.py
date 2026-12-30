@@ -13,7 +13,19 @@ from focus_lint.anomalies import (
     detect_anomalies,
     format_markdown,
 )
+from focus_lint.dashboard import write_dashboard
+from focus_lint.governance import (
+    TIER_PRESETS,
+    check_tag_coverage,
+    diff_exports,
+    forecast_spend,
+    init_config,
+    load_config,
+)
+from focus_lint.normalizer import SUPPORTED_PROVIDERS, normalize_file
+from focus_lint.sarif import anomaly_report_to_sarif, validation_report_to_sarif
 from focus_lint.validator import Issue, inspect_file, validate_file
+from focus_lint.webhooks import format_discord_payload, format_slack_payload
 
 
 def _escape_gh(value: str) -> str:
@@ -55,28 +67,31 @@ def _format_github_anomaly(path: str, anomaly: Anomaly) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="focus-lint",
-        description="Validate, inspect, and detect cost anomalies in FinOps FOCUS billing exports.",
+        description=(
+            "Validate, normalize, govern, detect anomalies, and render offline dashboards "
+            "for FinOps FOCUS billing exports."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    val_p = sub.add_parser(
-        "validate",
-        help="Validate a FOCUS export against schema and data-quality rules.",
-    )
+    # validate
+    val_p = sub.add_parser("validate", help="Validate a FOCUS export against schema rules.")
     val_p.add_argument("file", help="Path to CSV, JSON, or NDJSON export file.")
     val_p.add_argument(
         "--format",
-        choices=("text", "json", "github"),
+        choices=("text", "json", "github", "sarif"),
         default="text",
         help="Output format (default: text).",
     )
     val_p.add_argument(
         "--strict",
         action="store_true",
+        default=None,
         help="Fail with exit code 1 on warnings as well as errors.",
     )
 
+    # inspect
     insp_p = sub.add_parser("inspect", help="Print cost, provider, and charge-category summary.")
     insp_p.add_argument("file", help="Path to CSV, JSON, or NDJSON export file.")
     insp_p.add_argument(
@@ -86,69 +101,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text).",
     )
 
+    # anomalies
     anom_p = sub.add_parser(
         "anomalies",
         help="Detect spend spikes, unit-price jumps, and new entities.",
     )
     anom_p.add_argument("file", help="Path to CSV, JSON, or NDJSON export file.")
-    anom_p.add_argument(
-        "--metric", choices=("EffectiveCost", "BilledCost"), default="EffectiveCost"
-    )
+    anom_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
     anom_p.add_argument(
         "--group-by",
         default=",".join(DEFAULT_GROUP_BY),
         help="Comma-separated FOCUS columns to segment by.",
     )
     anom_p.add_argument("--method", choices=("mad", "zscore"), default="mad")
+    anom_p.add_argument("--threshold", type=float, default=None, help="Score threshold.")
+    anom_p.add_argument("--min-delta-usd", type=float, default=None, help="Min dollar delta.")
+    anom_p.add_argument("--min-pct-change", type=float, default=None, help="Min percent jump.")
     anom_p.add_argument(
-        "--threshold",
-        type=float,
-        default=3.5,
-        help="Score threshold (MAD or Z-score).",
+        "--min-new-entity-usd", type=float, default=None, help="Cold-start spend floor."
     )
+    anom_p.add_argument("--lookback-days", type=int, default=1, help="Latest dates to evaluate.")
+    anom_p.add_argument("--min-history-samples", type=int, default=4, help="Min baseline samples.")
     anom_p.add_argument(
-        "--min-delta-usd",
-        type=float,
-        default=50.0,
-        help="Minimum dollar delta to alert.",
+        "--include-non-usage", action="store_true", help="Include Credit/Tax/Purchase/Adjustment."
     )
-    anom_p.add_argument(
-        "--min-pct-change",
-        type=float,
-        default=20.0,
-        help="Minimum percent jump to alert.",
-    )
-    anom_p.add_argument(
-        "--min-new-entity-usd",
-        type=float,
-        default=25.0,
-        help="Cold-start entity spend floor.",
-    )
-    anom_p.add_argument(
-        "--lookback-days",
-        type=int,
-        default=1,
-        help="Number of latest dates to evaluate.",
-    )
-    anom_p.add_argument(
-        "--min-history-samples",
-        type=int,
-        default=4,
-        help="Minimum historical observations required before statistical scoring.",
-    )
-    anom_p.add_argument(
-        "--include-non-usage",
-        action="store_true",
-        help="Include Credit/Tax/Purchase/Adjustment rows.",
-    )
-    anom_p.add_argument(
-        "--policy",
-        default=None,
-        help="Optional JSON policy file for thresholds/suppressions.",
-    )
+    anom_p.add_argument("--policy", default=None, help="Optional JSON policy file.")
     anom_p.add_argument(
         "--format",
-        choices=("text", "json", "markdown", "github"),
+        choices=("text", "json", "markdown", "github", "sarif", "slack", "discord"),
         default="text",
         help="Output format (default: text).",
     )
@@ -158,27 +138,91 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Exit with code 1 if any anomaly meets or exceeds this severity.",
     )
+
+    # init
+    init_p = sub.add_parser("init", help="Create a starter .focus-lint.json config file.")
+    init_p.add_argument(
+        "--tier",
+        choices=tuple(TIER_PRESETS.keys()),
+        default="smb",
+        help="FinOps governance maturity tier (default: smb).",
+    )
+    init_p.add_argument("--output", default=".focus-lint.json", help="Config output path.")
+    init_p.add_argument("--force", action="store_true", help="Overwrite existing config file.")
+
+    # forecast
+    fc_p = sub.add_parser("forecast", help="Project 30-day spend run rate vs budget.")
+    fc_p.add_argument("file", help="Path to CSV, JSON, or NDJSON export file.")
+    fc_p.add_argument("--budget-usd", type=float, default=None, help="Monthly budget in USD.")
+    fc_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
+    fc_p.add_argument("--include-non-usage", action="store_true")
+    fc_p.add_argument("--format", choices=("text", "json"), default="text")
+
+    # diff
+    diff_p = sub.add_parser("diff", help="Compare baseline vs current FOCUS exports.")
+    diff_p.add_argument("baseline", help="Baseline FOCUS export file.")
+    diff_p.add_argument("current", help="Current FOCUS export file.")
+    diff_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
+    diff_p.add_argument("--min-delta-usd", type=float, default=0.0)
+    diff_p.add_argument("--format", choices=("text", "json"), default="text")
+
+    # tags
+    tags_p = sub.add_parser("tags", help="Measure row and spend tag allocation coverage.")
+    tags_p.add_argument("file", help="Path to CSV, JSON, or NDJSON export file.")
+    tags_p.add_argument("--required", default=None, help="Comma-separated required tag keys.")
+    tags_p.add_argument("--min-coverage-pct", type=float, default=None)
+    tags_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
+    tags_p.add_argument("--format", choices=("text", "json"), default="text")
+
+    # normalize
+    norm_p = sub.add_parser("normalize", help="Normalize raw GCP/AWS/Azure CSV to FOCUS v1.0 CSV.")
+    norm_p.add_argument("file", help="Raw provider CSV export file.")
+    norm_p.add_argument(
+        "--provider",
+        choices=SUPPORTED_PROVIDERS,
+        default="auto",
+        help="Cloud billing provider (default: auto).",
+    )
+    norm_p.add_argument("--output", required=True, help="Output FOCUS CSV path.")
+    norm_p.add_argument("--format", choices=("text", "json"), default="text")
+
+    # dashboard
+    dash_p = sub.add_parser("dashboard", help="Generate air-gapped HTML FinOps Command Center.")
+    dash_p.add_argument("file", help="Path to CSV, JSON, or NDJSON FOCUS export.")
+    dash_p.add_argument("--output", default="focus-dashboard.html", help="Output HTML path.")
+    dash_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
+    dash_p.add_argument("--policy", default=None, help="Optional JSON policy file.")
+    dash_p.add_argument("--budget-usd", type=float, default=None, help="Monthly budget in USD.")
+    dash_p.add_argument(
+        "--required-tags",
+        default=None,
+        help="Comma-separated required tag keys (default: env,team).",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-
     try:
+        args = _build_parser().parse_args(argv)
+        cfg = {} if args.command == "init" else load_config()
+
         if args.command == "validate":
+            strict = bool(cfg.get("strict", False)) if args.strict is None else args.strict
             report = validate_file(args.file)
             if args.format == "json":
                 print(json.dumps(report.to_dict(), indent=2))
+            elif args.format == "sarif":
+                print(json.dumps(validation_report_to_sarif(report, __version__), indent=2))
             elif args.format == "github":
                 for issue in report.issues:
                     print(_format_github_issue(report.path, issue))
-                status = "PASS" if report.passed(strict=args.strict) else "FAIL"
+                status = "PASS" if report.passed(strict=strict) else "FAIL"
                 print(
                     f"{status} | {report.path} | rows={report.row_count} "
                     f"errors={report.error_count} warnings={report.warning_count}"
                 )
             else:
-                status = "PASS" if report.passed(strict=args.strict) else "FAIL"
+                status = "PASS" if report.passed(strict=strict) else "FAIL"
                 print(
                     f"{status} | {report.path} | rows={report.row_count} "
                     f"errors={report.error_count} warnings={report.warning_count}"
@@ -187,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                     loc = f"row {issue.row}" if issue.row is not None else "schema"
                     col = f" [{issue.column}]" if issue.column else ""
                     print(f"  {issue.severity:5s} ({loc}{col}) {issue.rule}: {issue.message}")
-            return 0 if report.passed(strict=args.strict) else 1
+            return 0 if report.passed(strict=strict) else 1
 
         if args.command == "inspect":
             summary = inspect_file(args.file)
@@ -208,16 +252,36 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "anomalies":
+            metric = args.metric or cfg.get("metric", "EffectiveCost")
+            threshold = (
+                args.threshold if args.threshold is not None else float(cfg.get("threshold", 3.5))
+            )
+            min_delta = (
+                args.min_delta_usd
+                if args.min_delta_usd is not None
+                else float(cfg.get("min_delta_usd", 50.0))
+            )
+            min_pct = (
+                args.min_pct_change
+                if args.min_pct_change is not None
+                else float(cfg.get("min_pct_change", 20.0))
+            )
+            min_new = (
+                args.min_new_entity_usd
+                if args.min_new_entity_usd is not None
+                else float(cfg.get("min_new_entity_usd", 25.0))
+            )
+            fail_on = args.fail_on if args.fail_on is not None else cfg.get("fail_on")
             group_cols = tuple(c.strip() for c in args.group_by.split(",") if c.strip())
             report = detect_anomalies(
                 path=args.file,
-                metric=args.metric,
+                metric=metric,
                 group_by=group_cols,
                 method=args.method,
-                threshold=args.threshold,
-                min_delta_usd=args.min_delta_usd,
-                min_pct_change=args.min_pct_change,
-                min_new_entity_usd=args.min_new_entity_usd,
+                threshold=threshold,
+                min_delta_usd=min_delta,
+                min_pct_change=min_pct,
+                min_new_entity_usd=min_new,
                 include_non_usage=args.include_non_usage,
                 lookback_days=args.lookback_days,
                 policy_path=args.policy,
@@ -227,6 +291,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(report.to_dict(), indent=2))
             elif args.format == "markdown":
                 print(format_markdown(report))
+            elif args.format == "sarif":
+                print(json.dumps(anomaly_report_to_sarif(report, __version__), indent=2))
+            elif args.format == "slack":
+                print(json.dumps(format_slack_payload(report), indent=2))
+            elif args.format == "discord":
+                print(json.dumps(format_discord_payload(report), indent=2))
             elif args.format == "github":
                 for warning in report.warnings:
                     print(
@@ -265,8 +335,129 @@ def main(argv: list[str] | None = None) -> int:
                         f"delta=+${a.delta_usd:.2f}{pct} score={a.score:.2f} "
                         f"({a.baseline_type}, n={a.baseline_samples}) | top={top}"
                     )
-            return 1 if report.exceeds_threshold(args.fail_on) else 0
-    except (FileNotFoundError, ValueError, TypeError, OSError) as exc:
+            return 1 if report.exceeds_threshold(fail_on) else 0
+
+        if args.command == "init":
+            out = init_config(tier=args.tier, output_path=args.output, force=args.force)
+            print(f"INIT | created {out} (tier={args.tier})")
+            return 0
+
+        if args.command == "forecast":
+            metric = args.metric or cfg.get("metric", "EffectiveCost")
+            budget = args.budget_usd if args.budget_usd is not None else cfg.get("budget_usd")
+            res = forecast_spend(
+                args.file,
+                budget_usd=budget,
+                metric=metric,
+                include_non_usage=args.include_non_usage,
+            )
+            if args.format == "json":
+                print(json.dumps(res, indent=2))
+            else:
+                status = "PASS" if res["passed"] else "FAIL"
+                print(
+                    f"{status} | FORECAST | {res['path']} | days={res['days_observed']} "
+                    f"daily_avg=${res['daily_average']:.2f} "
+                    f"projected_30d=${res['projected_30d']:.2f} status={res['budget_status']}"
+                )
+                if res["budget_usd"] is not None:
+                    print(
+                        f"  Budget: ${res['budget_usd']:.2f} | "
+                        f"Utilization: {res['budget_utilization_pct']:.1f}% | "
+                        f"Variance: ${res['variance_usd']:+.2f}"
+                    )
+            return 0 if res["passed"] else 1
+
+        if args.command == "diff":
+            metric = args.metric or cfg.get("metric", "EffectiveCost")
+            res = diff_exports(
+                args.baseline,
+                args.current,
+                metric=metric,
+                min_delta_usd=args.min_delta_usd,
+            )
+            if args.format == "json":
+                print(json.dumps(res, indent=2))
+            else:
+                pct = (
+                    f" ({res['net_pct_change']:+.1f}%)" if res["net_pct_change"] is not None else ""
+                )
+                print(
+                    f"DIFF | {res['baseline_path']} -> {res['current_path']} | "
+                    f"base=${res['baseline_total']:.2f} curr=${res['current_total']:.2f} "
+                    f"delta=${res['net_delta_usd']:+.2f}{pct}"
+                )
+                for p in res["by_provider"]:
+                    print(f"  Provider {p['provider']}: ${p['delta_usd']:+.2f}")
+                for s in res["by_service"][:10]:
+                    print(f"  Service  {s['provider']} / {s['service']}: ${s['delta_usd']:+.2f}")
+            return 0
+
+        if args.command == "tags":
+            metric = args.metric or cfg.get("metric", "EffectiveCost")
+            req_raw = args.required
+            if req_raw is not None:
+                req_tags = tuple(t.strip() for t in req_raw.split(",") if t.strip())
+            else:
+                req_tags = tuple(cfg.get("required_tags", ["env", "team"]))
+            min_cov = (
+                args.min_coverage_pct
+                if args.min_coverage_pct is not None
+                else float(cfg.get("min_tag_coverage_pct", 0.0))
+            )
+            res = check_tag_coverage(
+                args.file,
+                required_tags=req_tags,
+                min_coverage_pct=min_cov,
+                metric=metric,
+            )
+            if args.format == "json":
+                print(json.dumps(res, indent=2))
+            else:
+                status = "PASS" if res["passed"] else "FAIL"
+                print(
+                    f"{status} | TAGS | {res['path']} | required={','.join(res['required_tags'])} "
+                    f"row_cov={res['row_coverage_pct']:.1f}% "
+                    f"spend_cov={res['spend_coverage_pct']:.1f}% "
+                    f"untagged=${res['untagged_spend']:.2f}"
+                )
+                for k, v in res["per_tag"].items():
+                    print(
+                        f"  - {k}: rows={v['row_coverage_pct']:.1f}% "
+                        f"spend={v['spend_coverage_pct']:.1f}%"
+                    )
+            return 0 if res["passed"] else 1
+
+        if args.command == "normalize":
+            res = normalize_file(args.file, args.output, provider=args.provider)
+            if args.format == "json":
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"NORMALIZED | {res['input_path']} -> {res['output_path']} | "
+                    f"provider={res['provider']} rows={res['rows_written']}"
+                )
+            return 0
+
+        if args.command == "dashboard":
+            metric = args.metric or cfg.get("metric", "EffectiveCost")
+            budget = args.budget_usd if args.budget_usd is not None else cfg.get("budget_usd")
+            if args.required_tags is not None:
+                req_tags = tuple(t.strip() for t in args.required_tags.split(",") if t.strip())
+            else:
+                req_tags = tuple(cfg.get("required_tags", ["env", "team"]))
+            out = write_dashboard(
+                input_path=args.file,
+                output_path=args.output,
+                metric=metric,
+                policy_path=args.policy,
+                budget_usd=budget,
+                required_tags=req_tags,
+            )
+            size_kb = out.stat().st_size / 1024.0
+            print(f"DASHBOARD | wrote {out} ({size_kb:.1f} KB)")
+            return 0
+    except (FileExistsError, FileNotFoundError, ValueError, TypeError, OSError) as exc:
         print(f"ERROR | {exc}", file=sys.stderr)
         return 2
 

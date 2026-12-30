@@ -4,15 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "focus-lint"
-version = "0.2.0"
-description = "Zero-dependency CLI validator, inspector, and anomaly detector for FinOps FOCUS billing exports (CSV, JSON, NDJSON)."
+version = "0.3.0"
+description = "Zero-dependency CLI validator, normalizer, governance suite, anomaly detector, and air-gapped HTML dashboard for FinOps FOCUS billing exports."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
 authors = [{ name = "Harish Rettangi" }]
-keywords = ["finops", "focus", "anomaly-detection", "cloud-billing", "gcp", "aws", "azure", "cost-management", "cli"]
+keywords = [
+    "finops",
+    "focus",
+    "anomaly-detection",
+    "cloud-billing",
+    "sarif",
+    "gcp",
+    "aws",
+    "azure",
+    "cost-management",
+    "cli",
+]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
@@ -57,3 +68,6 @@ target-version = "py39"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "TRY", "FURB", "RUF"]
 ignore = ["TRY003"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/focus_lint/dashboard.py" = ["E501"]

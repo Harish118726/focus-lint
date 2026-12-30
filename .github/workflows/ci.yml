@@ -28,34 +28,41 @@ jobs:
       - name: Install package with dev deps
         run: python -m pip install -e ".[dev]"
       - name: Byte-compile check
-        run: python -m compileall -q src tests benchmarks
+        run: python -m compileall -q src tests scripts benchmarks
       - name: Lint with ruff
-        run: ruff check src tests benchmarks
+        run: ruff check src tests scripts benchmarks
       - name: Check formatting with ruff
-        run: ruff format --check src tests benchmarks
+        run: ruff format --check src tests scripts benchmarks
       - name: Run pytest
         run: pytest -v
-      - name: CLI smoke tests
+      - name: CLI smoke tests (v0.1 - v0.3)
         run: |
           focus-lint --version
           python -m focus_lint --version
           focus-lint validate examples/sample_valid_focus.csv
           focus-lint validate examples/sample_valid_focus.csv --format json
+          focus-lint validate examples/sample_valid_focus.csv --format sarif > /tmp/val.sarif
           focus-lint validate examples/sample_valid_focus.ndjson
           focus-lint inspect examples/sample_valid_focus.csv
-          if focus-lint validate examples/sample_invalid_focus.csv; then
-            echo "Expected invalid sample to exit with code 1"
-            exit 1
-          fi
+          if focus-lint validate examples/sample_invalid_focus.csv; then exit 1; fi
           focus-lint validate examples/sample_invalid_focus.csv --format github || test $? -eq 1
           focus-lint anomalies examples/sample_enterprise_45d.csv
           focus-lint anomalies examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --format markdown
-          focus-lint anomalies examples/sample_enterprise_45d.csv --format github || test $? -eq 0
-          if focus-lint anomalies examples/sample_enterprise_45d.csv --fail-on high; then
-            echo "Expected high-severity anomalies to exit with code 1"
-            exit 1
-          fi
+          focus-lint anomalies examples/sample_enterprise_45d.csv --format slack > /tmp/slack.json
+          focus-lint anomalies examples/sample_enterprise_45d.csv --format discord > /tmp/discord.json
+          focus-lint anomalies examples/sample_enterprise_45d.csv --format sarif > /tmp/anom.sarif
+          if focus-lint anomalies examples/sample_enterprise_45d.csv --fail-on high; then exit 1; fi
+          focus-lint normalize examples/raw_gcp.csv --provider auto --output /tmp/norm_gcp.csv
+          focus-lint validate /tmp/norm_gcp.csv
+          focus-lint normalize examples/raw_aws.csv --provider auto --output /tmp/norm_aws.csv
+          focus-lint validate /tmp/norm_aws.csv
+          focus-lint normalize examples/raw_azure.csv --provider auto --output /tmp/norm_azure.csv
+          focus-lint validate /tmp/norm_azure.csv
+          focus-lint forecast examples/sample_enterprise_45d.csv --budget-usd 25000
+          focus-lint diff examples/sample_valid_focus.csv examples/sample_valid_focus.csv
+          focus-lint tags examples/sample_valid_focus.csv --required env --min-coverage-pct 60
+          focus-lint dashboard examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --output /tmp/dash.html
       - name: Benchmark smoke test
-        run: python benchmarks/benchmark_focus_lint.py --sizes 10000
+        run: python scripts/benchmark.py --sizes 1000
       - name: Verify wheel build
         run: python -m pip wheel --no-deps --no-build-isolation -w /tmp/dist .

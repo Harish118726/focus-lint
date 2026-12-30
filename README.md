@@ -5,220 +5,125 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB.svg)](pyproject.toml)
 [![Dependencies: zero](https://img.shields.io/badge/runtime%20deps-0-success.svg)](pyproject.toml)
 
-Zero-dependency CLI validator, inspector, and **enterprise anomaly detector** for **FinOps FOCUS** billing exports (CSV, JSON, and NDJSON/JSONL).
+Zero-dependency, offline-first CLI suite for **FinOps FOCUS** billing exports (CSV, JSON, and NDJSON/JSONL): schema validation, multi-cloud normalization, governance (config, forecasting, diffing, tag coverage), enterprise anomaly detection, SARIF/webhook integrations, and an air-gapped single-file HTML FinOps Command Center (`< 95 KB`).
 
-Built for FinOps engineers, cloud billing analysts, and CI pipelines that need fast, offline billing hygiene checks and low-noise cost anomaly detection without cloud credentials or external runtime dependencies.
+## Capabilities (`v0.3.0`)
 
-## Features
-
-- **Zero runtime dependencies:** Runs on the Python 3.9+ standard library only.
-- **Multi-format input:** Supports `.csv` (including UTF-8 BOM), `.json` (array of objects), and `.ndjson` / `.jsonl`.
-- **Schema & data-quality validation (`validate`):** 13 rules covering FOCUS v1.0 columns, enums, ISO-4217 currencies, finite decimals, `Tags` JSON objects, and ISO-8601 period bounds.
-- **Enterprise anomaly detection (`anomalies`):**
-  1. **Non-usage isolation:** Excludes `Credit`, `Tax`, `Purchase`, and `Adjustment` rows by default (`--include-non-usage` to override).
-  2. **Seasonality-aware robust baseline:** Day-of-week **Median + MAD** (Modified Z-Score) resists mean-poisoning from historical outages, with `--method zscore` and `flat_baseline_break` handling.
-  3. **Dual-threshold materiality gate:** Requires statistical score, dollar delta (`--min-delta-usd`), and percent jump (`--min-pct-change`)—filtering out noisy `$0.50 -> $5.00` alerts.
-  4. **Price vs. Volume attribution:** Splits spikes into `volume`, `unit_price`, `mixed`, or `unknown` (with mixed-unit safety) plus top-3 `ResourceId` contributors.
-  5. **Cold-start & policy suppressions:** Flags newly launched services/regions above `--min-new-entity-usd`, tracks mixed-currency warnings, accumulates with `Decimal` precision, and supports validated JSON suppression policies (`--policy`) with exact-date or `date_from`/`date_to`/`expires_on` windows.
-- **CI-friendly outputs:** `text`, `json`, `markdown` (PR/incident tables with pipe escaping), and `github` (GitHub Actions workflow annotations).
-- **Typed Python API:** Public exports with PEP 561 `py.typed` marker.
+- **Zero runtime dependencies:** Python 3.9+ standard library only.
+- **Constant-memory streaming (`validate`, `inspect`, `normalize`, `forecast`, `diff`, `tags`):** Row-by-row `iter_rows()` generator keeps peak memory at `~0.05–0.19 MB` even at 100,000 rows.
+- **Multi-cloud normalizer (`normalize`):** Auto-detects raw **GCP** (BigQuery Billing Export), **AWS** (CUR), and **Azure** (Cost Management) CSVs and writes canonical FOCUS v1.0 CSVs with formula-injection neutralization (`sanitize_cell()`).
+- **Governance (`init`, `forecast`, `diff`, `tags`):** `.focus-lint.json` tier presets (`individual`, `smb`, `enterprise`) with automatic discovery, 30-day run-rate forecasting vs budget, baseline/current deltas, and row/spend tag coverage.
+- **Enterprise anomaly detection (`anomalies`):** Day-of-week Median + MAD Modified Z-Score, non-usage isolation, materiality gate, price-vs-volume attribution, cold-start detection, JSON policy suppressions (including date windows), and mixed-currency warnings.
+- **CI, Security & Alerting:** `--format github`, `--format sarif` (SARIF v2.1.0 for GitHub Code Scanning), `--format slack` (Block Kit), `--format discord` (Embeds), `--format markdown`, reusable `action.yml`, `.pre-commit-hooks.yaml`, and scheduled workflow templates.
+- **Air-gapped FinOps Command Center (`dashboard`):** 2-pass streaming HTML generator (`~62 KB`) with strict CSP, `_safe_json()` XSS breakout escaping, zero external assets, graphite dark/light themes, sticky global filters, 4 tabs (`Overview`, `Drivers & Variance`, `Anomaly Triage`, `Hygiene & Governance`), 5 KPI cards, 3 SVG gauges, 6 interactive pure-SVG charts, what-if budget simulator, Executive/Engineer toggle, client-side CSV dropzone, formula-safe CSV export, and `@media print` support.
 
 ## Quickstart
 
 ```bash
 pip install -e .
+
+# Schema validation, SARIF & PR annotations
 focus-lint validate examples/sample_valid_focus.csv
+focus-lint validate examples/sample_invalid_focus.csv --format github
+focus-lint validate examples/sample_valid_focus.csv --format sarif > focus.sarif
+
+# Inspect & multi-cloud normalization
 focus-lint inspect examples/sample_valid_focus.csv
+focus-lint normalize examples/raw_gcp.csv --provider auto --output /tmp/gcp_focus.csv
+focus-lint normalize examples/raw_aws.csv --provider auto --output /tmp/aws_focus.csv
+focus-lint normalize examples/raw_azure.csv --provider auto --output /tmp/azure_focus.csv
+
+# Governance & planning
+focus-lint init --tier smb
+focus-lint forecast examples/sample_enterprise_45d.csv --budget-usd 25000
+focus-lint diff examples/sample_valid_focus.csv examples/sample_valid_focus.csv --min-delta-usd 5
+focus-lint tags examples/sample_valid_focus.csv --required env,team --min-coverage-pct 80
+
+# Anomaly detection & alerting
 focus-lint anomalies examples/sample_enterprise_45d.csv
-```
+focus-lint anomalies examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --format markdown
+focus-lint anomalies examples/sample_enterprise_45d.csv --format slack
+focus-lint anomalies examples/sample_enterprise_45d.csv --format discord
+focus-lint anomalies examples/sample_enterprise_45d.csv --format sarif
+focus-lint anomalies examples/sample_enterprise_45d.csv --fail-on high
 
-You can also invoke it as a module:
-
-```bash
-python -m focus_lint --version
-```
-
-## CLI Reference
-
-```text
-focus-lint validate  <file> [--format {text,json,github}] [--strict]
-focus-lint inspect   <file> [--format {text,json}]
-focus-lint anomalies <file> [--metric {EffectiveCost,BilledCost}]
-                            [--group-by COL1,COL2,...]
-                            [--method {mad,zscore}]
-                            [--threshold FLOAT]
-                            [--min-delta-usd FLOAT]
-                            [--min-pct-change FLOAT]
-                            [--min-new-entity-usd FLOAT]
-                            [--lookback-days INT]
-                            [--min-history-samples INT]
-                            [--include-non-usage]
-                            [--policy FILE]
-                            [--format {text,json,markdown,github}]
-                            [--fail-on {low,medium,high,critical}]
-focus-lint --version
+# Air-gapped HTML FinOps Command Center
+focus-lint dashboard examples/sample_enterprise_45d.csv \
+  --policy examples/sample_policy.json \
+  --budget-usd 25000 \
+  --required-tags env,team \
+  --output focus-dashboard.html
 ```
 
 Exit codes:
-- `0`: Validation passed, `inspect` succeeded, or `anomalies` stayed below `--fail-on`.
-- `1`: Validation failed (errors, or warnings under `--strict`), or an anomaly met/exceeded `--fail-on`.
-- `2`: File not found, unsupported format, malformed CSV/JSON/NDJSON/policy input, or invalid CLI option value.
+- `0`: Passed / below failure threshold.
+- `1`: Validation failed, budget exceeded, tag coverage below threshold, or anomaly met `--fail-on`.
+- `2`: Missing file, unsupported format, malformed CSV/JSON/policy, unknown provider, or invalid CLI option.
 
-## Verified Output (`v0.2.0`)
+## Live Measured Benchmarks (`v0.3.0`)
 
-```text
-$ focus-lint anomalies examples/sample_enterprise_45d.csv
-ANOMALIES | examples/sample_enterprise_45d.csv | dates=2026-12-15 found=3 suppressed=0 excluded_non_usage=1
-  CRITICAL [2026-12-15] Google Cloud / BigQuery / sub-analytics / us-central1 | rule=mad_spike driver=volume | actual=$550.00 base=$104.00 delta=+$446.00 (+428.8%) score=75.21 (day_of_week, n=6) | top=proj-data/dataset-prod=$550.00
-  HIGH     [2026-12-15] Google Cloud / Compute Engine / sub-prod / asia-south1 | rule=mad_spike driver=unit_price | actual=$420.00 base=$202.00 delta=+$218.00 (+107.9%) score=73.52 (day_of_week, n=6) | top=gke-node-pool-a=$420.00
-  MEDIUM   [2026-12-15] AWS / Amazon EC2 GPU / sub-ml / eu-central-1 | rule=new_entity driver=unknown | actual=$180.00 base=$0.00 delta=+$180.00 score=0.00 (cold_start, n=0) | top=i-0gpu999=$180.00
-```
-
-With `--policy examples/sample_policy.json --format markdown`:
-
-```markdown
-## FinOps Anomaly Report (`EffectiveCost`, `mad`)
-
-- **Target dates:** 2026-12-15
-- **Anomalies:** 2 (suppressed: 1)
-- **Rows used:** 136 / 137 (excluded non-usage: 1)
-- **Currencies:** USD
-
-| Severity | Date | Entity | Rule | Actual | Baseline | Delta | Driver |
-| --- | --- | --- | --- | ---: | ---: | ---: | --- |
-| CRITICAL | 2026-12-15 | Google Cloud / BigQuery / sub-analytics / us-central1 | `mad_spike` | $550.00 | $104.00 | +$446.00 (+428.8%) | `volume` |
-| HIGH | 2026-12-15 | Google Cloud / Compute Engine / sub-prod / asia-south1 | `mad_spike` | $420.00 | $202.00 | +$218.00 (+107.9%) | `unit_price` |
-```
-
-Passing `--fail-on high` exits with code `1` for CI alerting.
-
-### Validation & Inspection (`validate` / `inspect`)
-
-```text
-$ focus-lint validate examples/sample_valid_focus.csv
-PASS | examples/sample_valid_focus.csv | rows=3 errors=0 warnings=0
-
-$ focus-lint inspect examples/sample_valid_focus.csv
-Summary | examples/sample_valid_focus.csv | rows=3
-  Currencies:          USD
-  Total BilledCost:    19.2500
-  Total EffectiveCost: 16.7500
-  EffectiveCost by Provider:
-    - AWS: 8.7500
-    - Google Cloud: 8.0000
-  Rows by ChargeCategory:
-    - Credit: 1
-    - Usage: 2
-```
-
-When run against `examples/sample_invalid_focus.csv`, `focus-lint` exits with code `1` and reports `3` errors and `10` warnings.
-
-## Benchmarks (Measured, Reproducible)
-
-Run locally with:
+Reproduce with:
 
 ```bash
-python3 benchmarks/benchmark_focus_lint.py --sizes 10000,50000,100000
+python3 scripts/benchmark.py --sizes 1000,10000,100000
 ```
 
-Measured on Linux (Python 3.12.3, synthetic multi-cloud CSV exports generated by `benchmarks/benchmark_focus_lint.py`):
+Measured live on Linux (Python 3.12.3, `time.perf_counter()` + `tracemalloc` active; synthetic multi-cloud CSVs generated by `scripts/benchmark.py`; `tracemalloc` adds overhead to wall-clock time):
 
-### Throughput
+| Rows | Command | Runtime (ms) | Rows/s | Peak Memory (MB) | Output |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1,000 | `validate` | 151.4 | 6,605 | 0.08 | errors=0 |
+| 1,000 | `validate --format sarif` | 146.5 | 6,826 | 0.05 | SARIF 2.1.0 |
+| 1,000 | `inspect` | 58.2 | 17,182 | 0.05 | summary |
+| 1,000 | `anomalies` | 150.2 | 6,658 | 0.82 | found=1 |
+| 1,000 | `normalize` | 1,066.0 | 938 | 0.38 | GCP->FOCUS |
+| 1,000 | `dashboard` | 475.0 | 2,105 | 0.86 | 63.8 KB HTML |
+| 10,000 | `validate` | 1,594.6 | 6,271 | 0.05 | errors=0 |
+| 10,000 | `validate --format sarif` | 1,573.0 | 6,357 | 0.05 | SARIF 2.1.0 |
+| 10,000 | `inspect` | 630.2 | 15,868 | 0.05 | summary |
+| 10,000 | `anomalies` | 1,407.8 | 7,103 | 7.14 | found=1 |
+| 10,000 | `normalize` | 9,217.8 | 1,085 | 0.19 | GCP->FOCUS |
+| 10,000 | `dashboard` | 4,068.5 | 2,458 | 7.19 | 64.2 KB HTML |
+| 100,000 | `validate` | 14,488.5 | 6,902 | 0.05 | errors=0 |
+| 100,000 | `validate --format sarif` | 14,526.1 | 6,884 | 0.05 | SARIF 2.1.0 |
+| 100,000 | `inspect` | 5,791.0 | 17,268 | 0.05 | summary |
+| 100,000 | `anomalies` | 14,521.4 | 6,886 | 71.31 | found=1 |
+| 100,000 | `normalize` | 89,895.3 | 1,112 | 0.19 | GCP->FOCUS |
+| 100,000 | `dashboard` | 41,188.0 | 2,428 | 71.35 | 64.4 KB HTML |
 
-| Rows | `validate` (ms / rows/s) | `inspect` (ms / rows/s) | `anomalies` (ms / rows/s) |
-| ---: | ---: | ---: | ---: |
-| 10,000 | 274.8 ms (36,391/s) | 137.9 ms (72,542/s) | 230.3 ms (43,430/s) |
-| 50,000 | 2,111.9 ms (23,675/s) | 694.7 ms (71,974/s) | 1,547.4 ms (32,312/s) |
-| 100,000 | 3,114.2 ms (32,111/s) | 1,267.6 ms (78,889/s) | 2,753.7 ms (36,314/s) |
+*Note on `anomalies`/`dashboard` memory at 100k rows:* the synthetic benchmark generates 2,225 unique `(account, service)` series across 45 days (100k distinct `(series, date)` points). Real-world exports with lower series cardinality use proportionally less memory, while `validate`, `inspect`, `sarif`, and `normalize` stay flat at `0.05–0.19 MB`.
 
-### Detection Quality (Labeled 45-Day Synthetic Corpus)
+## Security Properties
 
-Includes poisoned historical outages, a lost-CUD unit-price jump, a cold-start GPU launch, a `$0.50 -> $6.00` percentage trap, a small dev sandbox, and a non-usage `Tax` invoice line:
+- Generated dashboards enforce `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">`.
+- Embedded JSON is escaped via `_safe_json()` (`<` -> `\u003c`, `>` -> `\u003e`, `&` -> `\u0026`, U+2028/U+2029) to prevent `</script>` breakout XSS.
+- Zero external `http(s)` assets, web fonts, CDNs, or telemetry calls inside `focus-dashboard.html`.
+- CSV normalization and dashboard CSV exports neutralize formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
-| Configuration | TP | FP | FN | Precision | Recall | F1 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mad_materiality_guarded` | 3 | 0 | 0 | 1.000 | 1.000 | 1.000 |
-| `naive_zscore_unguarded` | 2 | 3 | 1 | 0.400 | 0.667 | 0.500 |
-
-## Validation Rules
-
-| Rule | Severity | Description |
-| --- | --- | --- |
-| `missing_required_column` | `ERROR` | One of the 11 core FOCUS v1.0 required columns is missing. |
-| `missing_recommended_column` | `WARN` | One of the 8 recommended FOCUS columns is missing. |
-| `empty_required_value` | `ERROR` | `BillingAccountId`, `ProviderName`, or `ServiceName` is blank. |
-| `invalid_charge_category` | `ERROR` | `ChargeCategory` is not in `{Adjustment, Credit, Purchase, Tax, Usage}`. |
-| `invalid_currency` | `ERROR` | `BillingCurrency` is not a 3-letter uppercase ISO-4217 code. |
-| `mixed_currencies` | `WARN` | Multiple `BillingCurrency` values appear in the same export. |
-| `invalid_decimal` | `ERROR` | `BilledCost`, `EffectiveCost`, or non-empty `ConsumedQuantity` is non-numeric or non-finite (`NaN`/`Infinity`). |
-| `positive_credit_cost` | `WARN` | A `Credit` row has a positive `BilledCost` or `EffectiveCost`. |
-| `invalid_tags_json` | `WARN` | Non-empty `Tags` value is not a valid JSON object. |
-| `invalid_timestamp` | `ERROR` | Period timestamp is not valid ISO-8601. |
-| `mixed_timezone_awareness` | `ERROR` | Paired start/end timestamps mix timezone-aware and naive values. |
-| `inverted_period` | `ERROR` | `BillingPeriodStart > BillingPeriodEnd` or `ChargePeriodStart > ChargePeriodEnd`. |
-| `charge_outside_billing_period` | `WARN` | `ChargePeriod` extends outside the row's `BillingPeriod`. |
-
-## Policy File Schema (`--policy`)
-
-```json
-{
-  "threshold": 3.5,
-  "min_delta_usd": 50.0,
-  "min_pct_change": 20.0,
-  "min_new_entity_usd": 25.0,
-  "suppressions": [
-    {
-      "ServiceName": "Amazon EC2 GPU",
-      "RegionId": "eu-central-1",
-      "date_from": "2026-12-14",
-      "date_to": "2026-12-16",
-      "reason": "Planned ML benchmark window"
-    }
-  ]
-}
-```
-
-Suppression rules match case-insensitively on any dimension in `--group-by`, plus optional exact `date` or inclusive `date_from` / `date_to` (`expires_on`) bounds.
-
-## GitHub Actions Integration
+## GitHub Action & Pre-commit
 
 ```yaml
-- name: Validate FOCUS export
-  run: focus-lint validate billing/export.csv --format github --strict
-
-- name: Gate on high/critical cost anomalies
-  run: focus-lint anomalies billing/export.csv --policy finops/policy.json --format github --fail-on high
+- uses: Harish118726/focus-lint@v0.3.0
+  with:
+    command: validate
+    args: billing/export.csv --format sarif --strict
 ```
 
-## Python API
-
-```python
-from focus_lint import detect_anomalies, inspect_file, validate_file
-
-val = validate_file("examples/sample_valid_focus.csv")
-assert val.passed(strict=True)
-
-summary = inspect_file("examples/sample_valid_focus.csv")
-print(summary["effective_cost_by_provider"])
-
-anom = detect_anomalies("examples/sample_enterprise_45d.csv", policy_path="examples/sample_policy.json")
-print(anom.highest_severity(), len(anom.anomalies))
-```
-
-## Limitations & Roadmap
-
-- Anomaly detection aggregates single-currency exports without FX conversion (multi-currency inputs emit a warning).
-- Provider-specific raw-to-FOCUS normalization presets (GCP BigQuery export, AWS CUR, Azure Cost Management) and SARIF output (`--format sarif`) are planned for future releases.
+See reusable templates:
+- [action.yml](action.yml)
+- [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml)
+- [.github/workflows/example-weekly-finops.yml](.github/workflows/example-weekly-finops.yml)
+- [.github/workflows/example-dashboard-pages.yml](.github/workflows/example-dashboard-pages.yml)
 
 ## Development & Tests
 
 ```bash
 pip install -e ".[dev]"
-python3 -m compileall -q src tests benchmarks
-ruff check src tests benchmarks
-ruff format --check src tests benchmarks
+python3 -m compileall -q src tests scripts benchmarks
+ruff check src tests scripts benchmarks
+ruff format --check src tests scripts benchmarks
 pytest -v
-python3 benchmarks/benchmark_focus_lint.py --sizes 10000
+python3 scripts/benchmark.py --sizes 1000,10000,100000
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md).

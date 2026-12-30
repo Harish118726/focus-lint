@@ -1,0 +1,34 @@
+name: Example Weekly FinOps Audit
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  finops-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install focus-lint
+        run: python -m pip install --no-deps .
+      - name: Validate FOCUS export (SARIF)
+        run: focus-lint validate examples/sample_valid_focus.csv --format sarif > focus-validate.sarif
+      - name: Check tag coverage
+        run: focus-lint tags examples/sample_valid_focus.csv --required env --min-coverage-pct 60
+      - name: Forecast 30-day run rate
+        run: focus-lint forecast examples/sample_enterprise_45d.csv --budget-usd 25000
+      - name: Detect anomalies (Markdown summary)
+        run: focus-lint anomalies examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --format markdown >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload SARIF results
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: focus-validate.sarif

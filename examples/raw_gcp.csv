@@ -1,0 +1,4 @@
+billing_account_id,invoice.month,usage_start_time,usage_end_time,service.description,service.category,project.id,location.region,resource.name,cost_type,currency,cost,credits.amount,usage.amount,usage.unit,labels
+01234A-56789B-CDEF01,202611,2026-11-10T00:00:00Z,2026-11-10T01:00:00Z,BigQuery,Analytics,proj-analytics-prod,us-central1,datasets/events_v2,regular,usd,145.50,-15.50,25.0,TB,"{""env"":""prod"",""team"":""data""}"
+01234A-56789B-CDEF01,202611,2026-11-10T00:00:00Z,2026-11-10T01:00:00Z,Compute Engine,Compute,proj-web-prod,asia-south1,instances/gke-pool-1,regular,USD,210.00,,100.0,vCPU-Hours,"env=prod,team=platform"
+01234A-56789B-CDEF01,202611,2026-11-11T00:00:00Z,2026-11-11T01:00:00Z,Cloud Storage,Storage,proj-data-lake,us-east1,buckets/raw-logs,credit,USD,-20.00,,0,GB-Month,"{""env"":""prod"",""team"":""data""}"

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import statistics
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from focus_lint.validator import _parse_decimal, _parse_iso, load_rows
+from focus_lint.validator import _parse_decimal, _parse_iso, _read_csv_columns, iter_rows
 
 SEVERITY_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 DEFAULT_GROUP_BY = ("ProviderName", "ServiceName", "SubAccountId", "RegionId")
@@ -226,7 +227,7 @@ def _load_policy(policy_path: str | Path | None) -> dict[str, Any]:
 
 def detect_anomalies_from_rows(
     columns: list[str],
-    rows: list[dict[str, Any]],
+    rows: Iterable[dict[str, Any]],
     path: str = "<memory>",
     metric: str = "EffectiveCost",
     group_by: tuple[str, ...] = DEFAULT_GROUP_BY,
@@ -261,7 +262,7 @@ def detect_anomalies_from_rows(
     )
     suppressions = list(cfg.get("suppressions", []))
 
-    if rows and metric not in columns:
+    if columns and metric not in columns:
         raise ValueError(f"Metric column '{metric}' not found in export.")
 
     # Aggregate daily spend and quantity with Decimal precision to avoid float drift.
@@ -271,11 +272,15 @@ def detect_anomalies_from_rows(
     daily_resources: dict[tuple[str, ...], dict[date, dict[str, Decimal]]] = {}
     all_dates: set[date] = set()
     currencies: set[str] = set()
+    rows_scanned = 0
     rows_used = 0
     rows_excluded_non_usage = 0
     zero = Decimal(0)
 
     for row in rows:
+        rows_scanned += 1
+        if not columns and rows_scanned == 1 and metric not in row:
+            raise ValueError(f"Metric column '{metric}' not found in export.")
         cat = str(
             row.get("ChargeCategory") if row.get("ChargeCategory") is not None else ""
         ).strip()
@@ -331,7 +336,7 @@ def detect_anomalies_from_rows(
             path=path,
             metric=metric,
             method=method,
-            rows_scanned=len(rows),
+            rows_scanned=rows_scanned,
             rows_used=rows_used,
             rows_excluded_non_usage=rows_excluded_non_usage,
             target_dates=[],
@@ -345,7 +350,7 @@ def detect_anomalies_from_rows(
         path=path,
         metric=metric,
         method=method,
-        rows_scanned=len(rows),
+        rows_scanned=rows_scanned,
         rows_used=rows_used,
         rows_excluded_non_usage=rows_excluded_non_usage,
         target_dates=[d.isoformat() for d in target_date_objs],
@@ -494,10 +499,10 @@ def detect_anomalies(
     """Detect spend spikes, unit-price jumps, and new-entity cold starts on a FOCUS export."""
     policy = _load_policy(policy_path)
     file_path = Path(path)
-    columns, rows = load_rows(file_path)
+    columns = _read_csv_columns(file_path) if file_path.suffix.lower() == ".csv" else []
     return detect_anomalies_from_rows(
         columns=columns,
-        rows=rows,
+        rows=iter_rows(file_path),
         path=str(file_path),
         metric=metric,
         group_by=group_by,
