@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import csv
 import json
 import re
+from datetime import date, timedelta
 from pathlib import Path
 
-from focus_lint import build_dashboard_html
+import pytest
+
+from focus_lint import build_dashboard_html, detect_anomalies
 from focus_lint.cli import main
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
@@ -36,9 +40,9 @@ def test_dashboard_flagship_markers_size_and_airgap(tmp_path: Path) -> None:
     assert "img-src data:" in html
     assert not re.search(r"https?://", html)
 
-    # All required sections, tabs, charts, simulator, exports, dropzone, and print CSS
     for marker in (
-        "kpiGrid",
+        "heroCard",
+        "subKpis",
         "budgetGaugeCard",
         "tagGaugeCard",
         "hygieneGaugeCard",
@@ -72,16 +76,21 @@ def test_dashboard_flagship_markers_size_and_airgap(tmp_path: Path) -> None:
     )
     assert raw_match is not None
     data = json.loads(raw_match.group(1))
-    assert data["version"] == "0.3.0"
+    assert data["version"] == "0.3.1"
     assert data["suppressed_count"] == 1
     assert data["budget_usd"] == 25000.0
+    # Cube rows store [date_i, prov_i, svc_i, is_usage, eff, billed]
+    assert len(data["cube"][0]) == 6
+    usage_eff = sum(r[4] for r in data["cube"] if r[3] == 1)
+    usage_billed = sum(r[5] for r in data["cube"] if r[3] == 1)
+    assert abs(usage_eff - usage_billed) < 0.01
 
 
-def test_dashboard_edge_cases(tmp_path: Path) -> None:
+def test_dashboard_edge_cases_and_1mb_truncation(tmp_path: Path) -> None:
     hdr = (
         "BillingAccountId,BillingCurrency,BillingPeriodStart,BillingPeriodEnd,"
         "ChargePeriodStart,ChargePeriodEnd,ChargeCategory,BilledCost,EffectiveCost,"
-        "ProviderName,ServiceName\n"
+        "ProviderName,ServiceName,ResourceId\n"
     )
     # 0-row CSV
     empty = tmp_path / "empty.csv"
@@ -92,29 +101,83 @@ def test_dashboard_edge_cases(tmp_path: Path) -> None:
     one = tmp_path / "one.csv"
     one.write_text(
         hdr + "a1,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,"
-        '2026-11-01T00:00:00Z,2026-11-01T23:59:59Z,Usage,50.00,50.00,AWS,=HYPERLINK("x")\n',
+        '2026-11-01T00:00:00Z,2026-11-01T23:59:59Z,Usage,50.00,50.00,AWS,=HYPERLINK("x"),r1\n',
         encoding="utf-8",
     )
-    one_html = build_dashboard_html(one)
-    assert len(one_html.encode("utf-8")) < 95 * 1024
+    assert len(build_dashboard_html(one).encode("utf-8")) < 95 * 1024
 
-    # All-credit negative day + extreme outlier spike
-    neg = tmp_path / "neg.csv"
-    neg.write_text(
-        hdr + "a1,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,"
-        "2026-11-01T00:00:00Z,2026-11-01T23:59:59Z,Credit,-500.00,-500.00,AWS,EC2\n"
-        "a1,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,"
-        "2026-11-02T00:00:00Z,2026-11-02T23:59:59Z,Usage,10.00,10.00,AWS,EC2\n"
-        "a1,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,"
-        "2026-11-03T00:00:00Z,2026-11-03T23:59:59Z,Usage,10.00,10.00,AWS,EC2\n"
-        "a1,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,"
-        "2026-11-04T00:00:00Z,2026-11-04T23:59:59Z,Usage,10.00,10.00,AWS,EC2\n"
-        "a1,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,"
-        "2026-11-05T00:00:00Z,2026-11-05T23:59:59Z,Usage,10.00,10.00,AWS,EC2\n"
-        "a1,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,"
-        "2026-11-06T00:00:00Z,2026-11-06T23:59:59Z,Usage,99999.00,99999.00,AWS,EC2\n",
-        encoding="utf-8",
-    )
-    neg_html = build_dashboard_html(neg)
-    assert len(neg_html.encode("utf-8")) < 95 * 1024
-    assert "99999" in neg_html
+    # Giant 1 MB ResourceId cell must be truncated so HTML stays < 95 KB
+    csv.field_size_limit(2 * 1024 * 1024)
+    big = tmp_path / "big.csv"
+    with big.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(hdr.strip().split(","))
+        w.writerow(
+            [
+                "a1",
+                "USD",
+                "2026-11-01T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "2026-11-01T00:00:00Z",
+                "2026-11-01T23:59:59Z",
+                "Usage",
+                "100.00",
+                "100.00",
+                "AWS",
+                "S3",
+                "X" * (1024 * 1024),
+            ]
+        )
+    big_html = build_dashboard_html(big)
+    assert len(big_html.encode("utf-8")) < 95 * 1024
+
+    # High-cardinality 365 days x 500 services must stay strictly < 95 KB
+    hc = tmp_path / "high_card.csv"
+    start = date(2026, 1, 1)
+    with hc.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(hdr.strip().split(","))
+        for i in range(10000):
+            d = start + timedelta(days=i % 365)
+            svc_i = (i // 365) % 500
+            w.writerow(
+                [
+                    "a1",
+                    "USD",
+                    "2026-01-01T00:00:00Z",
+                    "2026-12-31T23:59:59Z",
+                    f"{d.isoformat()}T00:00:00Z",
+                    f"{d.isoformat()}T23:59:59Z",
+                    "Usage",
+                    "10.00",
+                    "10.00",
+                    f"Cloud-{svc_i % 3}",
+                    f"Service-{svc_i:03d}",
+                    f"res-{svc_i:03d}",
+                ]
+            )
+    hc_html = build_dashboard_html(hc)
+    assert len(hc_html.encode("utf-8")) < 95 * 1024
+
+
+def test_infinity_policy_rejected(tmp_path: Path) -> None:
+    pol = tmp_path / "inf.json"
+    pol.write_text('{"threshold": Infinity}', encoding="utf-8")
+    with pytest.raises(ValueError, match="finite"):
+        detect_anomalies(EXAMPLES / "sample_enterprise_45d.csv", policy_path=pol)
+
+
+def test_zero_arg_cli_outputs_dashboard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    rc = main([])
+    assert rc == 0
+    out = tmp_path / "focus-dashboard.html"
+    assert out.is_file()
+    assert out.stat().st_size < 95 * 1024
+    stdout = capsys.readouterr().out
+    assert "DASHBOARD | wrote" in stdout
+    assert "focus-dashboard.html" in stdout

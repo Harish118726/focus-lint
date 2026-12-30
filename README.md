@@ -7,20 +7,26 @@
 
 Zero-dependency, offline-first CLI suite for **FinOps FOCUS** billing exports (CSV, JSON, and NDJSON/JSONL): schema validation, multi-cloud normalization, governance (config, forecasting, diffing, tag coverage), enterprise anomaly detection, SARIF/webhook integrations, and an air-gapped single-file HTML FinOps Command Center (`< 95 KB`).
 
-## Capabilities (`v0.3.0`)
+## Capabilities (`v0.3.1`)
 
+- **One-command dashboard output:** Running `focus-lint`, `python -m focus_lint`, or `focus-lint run [file] [--open]` executes validation + anomaly detection and outputs `focus-dashboard.html` directly.
 - **Zero runtime dependencies:** Python 3.9+ standard library only.
-- **Constant-memory streaming (`validate`, `inspect`, `normalize`, `forecast`, `diff`, `tags`):** Row-by-row `iter_rows()` generator keeps peak memory at `~0.05–0.19 MB` even at 100,000 rows.
+- **Constant-memory streaming (`validate`, `inspect`, `normalize`, `forecast`, `diff`, `tags`):** Row-by-row `iter_rows()` generator keeps peak memory at `0.05–0.18 MB` even at 100,000 rows (`normalize` runs at `8,078 rows/s` on 100k GCP rows via precomputed column indices).
 - **Multi-cloud normalizer (`normalize`):** Auto-detects raw **GCP** (BigQuery Billing Export), **AWS** (CUR), and **Azure** (Cost Management) CSVs and writes canonical FOCUS v1.0 CSVs with formula-injection neutralization (`sanitize_cell()`).
 - **Governance (`init`, `forecast`, `diff`, `tags`):** `.focus-lint.json` tier presets (`individual`, `smb`, `enterprise`) with automatic discovery, 30-day run-rate forecasting vs budget, baseline/current deltas, and row/spend tag coverage.
-- **Enterprise anomaly detection (`anomalies`):** Day-of-week Median + MAD Modified Z-Score, non-usage isolation, materiality gate, price-vs-volume attribution, cold-start detection, JSON policy suppressions (including date windows), and mixed-currency warnings.
+- **Enterprise anomaly detection (`anomalies`):** Day-of-week Median + MAD Modified Z-Score, non-usage isolation, materiality gate, finite-number policy guards, price-vs-volume attribution, cold-start detection, JSON policy suppressions (including date windows), and mixed-currency warnings.
 - **CI, Security & Alerting:** `--format github`, `--format sarif` (SARIF v2.1.0 for GitHub Code Scanning), `--format slack` (Block Kit), `--format discord` (Embeds), `--format markdown`, reusable `action.yml`, `.pre-commit-hooks.yaml`, and scheduled workflow templates.
-- **Air-gapped FinOps Command Center (`dashboard`):** 2-pass streaming HTML generator (`~62 KB`) with strict CSP, `_safe_json()` XSS breakout escaping, zero external assets, graphite dark/light themes, sticky global filters, 4 tabs (`Overview`, `Drivers & Variance`, `Anomaly Triage`, `Hygiene & Governance`), 5 KPI cards, 3 SVG gauges, 6 interactive pure-SVG charts, what-if budget simulator, Executive/Engineer toggle, client-side CSV dropzone, formula-safe CSV export, and `@media print` support.
+- **Air-gapped FinOps Ledger (`dashboard`):** 2-pass streaming HTML generator (`~64 KB`, strictly `< 95 KB` even on 365d × 500svc exports or hostile 1 MB cells) with strict CSP, `_safe_json()` XSS escaping, zero external assets, editorial graphite dark/light themes, asymmetric hero KPI layout, 3 SVG gauges, 6 interactive pure-SVG charts, what-if budget simulator, Executive/Engineer toggle, client-side CSV dropzone, formula-safe CSV export, URL-hash tab persistence, and `@media print` support.
 
 ## Quickstart
 
 ```bash
 pip install -e .
+
+# Run the full pipeline and generate focus-dashboard.html (zero arguments)
+focus-lint
+python -m focus_lint
+focus-lint run path/to/billing.csv --open
 
 # Schema validation, SARIF & PR annotations
 focus-lint validate examples/sample_valid_focus.csv

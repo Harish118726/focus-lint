@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import webbrowser
+from pathlib import Path
 
 from focus_lint import __version__
 from focus_lint.anomalies import (
@@ -26,6 +28,73 @@ from focus_lint.normalizer import SUPPORTED_PROVIDERS, normalize_file
 from focus_lint.sarif import anomaly_report_to_sarif, validation_report_to_sarif
 from focus_lint.validator import Issue, inspect_file, validate_file
 from focus_lint.webhooks import format_discord_payload, format_slack_payload
+
+
+def _default_demo_paths() -> tuple[Path, Path | None]:
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    sample = repo_root / "examples" / "sample_enterprise_45d.csv"
+    policy = repo_root / "examples" / "sample_policy.json"
+    if sample.is_file():
+        return sample, (policy if policy.is_file() else None)
+    cwd_sample = Path.cwd() / "examples" / "sample_enterprise_45d.csv"
+    cwd_policy = Path.cwd() / "examples" / "sample_policy.json"
+    if cwd_sample.is_file():
+        return cwd_sample, (cwd_policy if cwd_policy.is_file() else None)
+    raise FileNotFoundError(
+        "No input file specified and examples/sample_enterprise_45d.csv was not found. "
+        "Pass a file path: focus-lint run <file.csv>"
+    )
+
+
+def _run_pipeline(
+    input_path: Path,
+    output_path: str | Path,
+    cfg: dict[str, object],
+    metric: str | None = None,
+    policy_path: str | Path | None = None,
+    budget_usd: float | None = None,
+    required_tags: tuple[str, ...] | None = None,
+    open_browser: bool = False,
+) -> int:
+    resolved_metric = str(metric or cfg.get("metric", "EffectiveCost"))
+    cfg_budget = cfg.get("budget_usd")
+    resolved_budget = (
+        budget_usd
+        if budget_usd is not None
+        else (float(cfg_budget) if isinstance(cfg_budget, (int, float)) else None)
+    )
+    if required_tags is not None:
+        resolved_tags = required_tags
+    else:
+        raw_tags = cfg.get("required_tags", ["env", "team"])
+        resolved_tags = (
+            tuple(str(t) for t in raw_tags) if isinstance(raw_tags, list) else ("env", "team")
+        )
+
+    val_rep = validate_file(input_path)
+    anom_rep = detect_anomalies(
+        input_path,
+        metric=resolved_metric,
+        policy_path=policy_path,
+    )
+    out = write_dashboard(
+        input_path=input_path,
+        output_path=output_path,
+        metric=resolved_metric,
+        policy_path=policy_path,
+        budget_usd=resolved_budget,
+        required_tags=resolved_tags,
+    )
+    size_kb = out.stat().st_size / 1024.0
+    print(
+        f"RUN | {input_path} | rows={val_rep.row_count} "
+        f"errors={val_rep.error_count} warnings={val_rep.warning_count} "
+        f"anomalies={len(anom_rep.anomalies)} suppressed={anom_rep.suppressed_count}"
+    )
+    print(f"DASHBOARD | wrote {out.resolve()} ({size_kb:.1f} KB)")
+    if open_browser:
+        webbrowser.open(out.resolve().as_uri())
+    return 0
 
 
 def _escape_gh(value: str) -> str:
@@ -69,11 +138,38 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="focus-lint",
         description=(
             "Validate, normalize, govern, detect anomalies, and render offline dashboards "
-            "for FinOps FOCUS billing exports."
+            "for FinOps FOCUS billing exports. Running with no arguments executes the "
+            "full pipeline on the sample export and outputs focus-dashboard.html."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--output",
+        default=None,
+        help=(
+            "Dashboard HTML output path when running with no subcommand "
+            "(default: focus-dashboard.html)."
+        ),
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the generated dashboard in the default browser.",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    # run (explicit alias for end-to-end pipeline -> dashboard)
+    run_p = sub.add_parser(
+        "run",
+        help="Run validation, anomaly detection, and render focus-dashboard.html.",
+    )
+    run_p.add_argument("file", nargs="?", default=None, help="FOCUS export path (optional).")
+    run_p.add_argument("--output", default="focus-dashboard.html", help="Output HTML path.")
+    run_p.add_argument("--metric", choices=("EffectiveCost", "BilledCost"), default=None)
+    run_p.add_argument("--policy", default=None, help="Optional JSON policy file.")
+    run_p.add_argument("--budget-usd", type=float, default=None, help="Monthly budget in USD.")
+    run_p.add_argument("--required-tags", default=None, help="Comma-separated tag keys.")
+    run_p.add_argument("--open", action="store_true", help="Open generated dashboard in browser.")
 
     # validate
     val_p = sub.add_parser("validate", help="Validate a FOCUS export against schema rules.")
@@ -205,6 +301,39 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = _build_parser().parse_args(argv)
         cfg = {} if args.command == "init" else load_config()
+
+        if args.command is None:
+            sample, policy = _default_demo_paths()
+            return _run_pipeline(
+                input_path=sample,
+                output_path=args.output or "focus-dashboard.html",
+                cfg=cfg,
+                policy_path=policy,
+                open_browser=args.open,
+            )
+
+        if args.command == "run":
+            if args.file:
+                in_path = Path(args.file)
+                pol_path = args.policy
+            else:
+                in_path, default_pol = _default_demo_paths()
+                pol_path = args.policy or default_pol
+            req_tags = (
+                tuple(t.strip() for t in args.required_tags.split(",") if t.strip())
+                if args.required_tags is not None
+                else None
+            )
+            return _run_pipeline(
+                input_path=in_path,
+                output_path=args.output,
+                cfg=cfg,
+                metric=args.metric,
+                policy_path=pol_path,
+                budget_usd=args.budget_usd,
+                required_tags=req_tags,
+                open_browser=args.open,
+            )
 
         if args.command == "validate":
             strict = bool(cfg.get("strict", False)) if args.strict is None else args.strict

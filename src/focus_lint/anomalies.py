@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -201,7 +202,7 @@ def _as_non_negative_float(name: str, value: Any) -> float:
         num = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a non-negative number.") from exc
-    if num < 0 or num != num:  # reject negative and NaN
+    if not math.isfinite(num) or num < 0:
         raise ValueError(f"{name} must be a non-negative finite number.")
     return num
 
