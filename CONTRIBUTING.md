@@ -1,6 +1,6 @@
 # Contributing to `focus-lint`
 
-Contributions are welcome — especially new FOCUS schema rules, provider mapping presets (GCP, AWS, Azure, OCI), and anonymized edge-case test fixtures.
+Contributions are welcome — especially new FOCUS schema rules, provider mapping presets (GCP, AWS, Azure, OCI), anomaly detection improvements, and anonymized edge-case test fixtures.
 
 Please follow our [Code of Conduct](CODE_OF_CONDUCT.md) in all interactions.
 
@@ -19,10 +19,11 @@ pip install -e ".[dev]"
 Before opening a pull request, run:
 
 ```bash
-python3 -m compileall -q src tests
-ruff check src tests
-ruff format --check src tests
+python3 -m compileall -q src tests benchmarks
+ruff check src tests benchmarks
+ruff format --check src tests benchmarks
 pytest -v
+python3 benchmarks/benchmark_focus_lint.py --sizes 10000
 ```
 
 ## Design Principles
@@ -30,10 +31,11 @@ pytest -v
 - **Zero runtime dependencies:** `src/focus_lint/` uses only the Python 3.9+ standard library.
 - **Offline & safe by default:** Never make network calls, require cloud credentials, or execute untrusted data.
 - **Anonymized fixtures only:** Never commit real cloud billing exports, account IDs, or resource secrets to `examples/` or `tests/`.
+- **Measured benchmarks only:** Never fabricate metrics, precision/recall scores, or throughput numbers.
 
 ## Good First Contributions
 
 - Add new FOCUS v1.x column and enum checks in `src/focus_lint/validator.py`.
 - Add provider-specific normalization presets (GCP BigQuery export, AWS CUR, Azure Cost Management -> FOCUS).
-- Add anonymized sample exports (including edge cases like Azure/OCI rows, Tax/Adjustment/Purchase rows) under `examples/`.
+- Add anonymized multi-cloud sample exports under `examples/`.
 - Add SARIF output format (`--format sarif`) for GitHub Code Scanning.

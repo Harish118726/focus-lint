@@ -1,0 +1,13 @@
+{
+  "threshold": 3.5,
+  "min_delta_usd": 50.0,
+  "min_pct_change": 20.0,
+  "min_new_entity_usd": 25.0,
+  "suppressions": [
+    {
+      "ServiceName": "Amazon EC2 GPU",
+      "RegionId": "eu-central-1",
+      "reason": "Planned ML benchmark window"
+    }
+  ]
+}
