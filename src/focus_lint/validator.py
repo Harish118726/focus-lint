@@ -12,6 +12,10 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from focus_lint.fx import FxRates, convert_amount
+
+DEFAULT_MAX_ISSUES = 500
+
 REQUIRED_COLUMNS = (
     "BillingAccountId",
     "BillingCurrency",
@@ -76,6 +80,27 @@ class Issue:
         }
 
 
+class _IssueCollector:
+    """Bounded issue list keeping exact total error/warning counts in O(1) memory."""
+
+    def __init__(self, max_issues: int | None = DEFAULT_MAX_ISSUES) -> None:
+        self.max_issues = max_issues if (max_issues is not None and max_issues > 0) else None
+        self.issues: list[Issue] = []
+        self.total_errors = 0
+        self.total_warnings = 0
+        self.truncated = 0
+
+    def append(self, issue: Issue) -> None:
+        if issue.severity == "ERROR":
+            self.total_errors += 1
+        else:
+            self.total_warnings += 1
+        if self.max_issues is None or len(self.issues) < self.max_issues:
+            self.issues.append(issue)
+        else:
+            self.truncated += 1
+
+
 @dataclass
 class ValidationReport:
     path: str
@@ -83,13 +108,21 @@ class ValidationReport:
     columns: list[str]
     issues: list[Issue] = field(default_factory=list)
     invalid_cost_rows: int = 0
+    truncated_issues: int = 0
+    max_issues: int | None = None
+    _total_errors: int | None = None
+    _total_warnings: int | None = None
 
     @property
     def error_count(self) -> int:
+        if self._total_errors is not None:
+            return self._total_errors
         return sum(1 for i in self.issues if i.severity == "ERROR")
 
     @property
     def warning_count(self) -> int:
+        if self._total_warnings is not None:
+            return self._total_warnings
         return sum(1 for i in self.issues if i.severity == "WARN")
 
     def passed(self, strict: bool = False) -> bool:
@@ -104,6 +137,7 @@ class ValidationReport:
             "invalid_cost_rows": self.invalid_cost_rows,
             "error_count": self.error_count,
             "warning_count": self.warning_count,
+            "truncated_issues": self.truncated_issues,
             "issues": [i.to_dict() for i in self.issues],
         }
 
@@ -249,7 +283,7 @@ def _validate_row(
     idx: int,
     row: dict[str, Any],
     col_set: set[str],
-    issues: list[Issue],
+    issues: Any,
     seen_currencies: set[str],
 ) -> bool:
     """Validate one row, append issues, and return True if cost fields are invalid."""
@@ -479,13 +513,14 @@ def validate_rows(
     columns: list[str],
     rows: list[dict[str, Any]],
     path: str = "<memory>",
+    max_issues: int | None = DEFAULT_MAX_ISSUES,
 ) -> ValidationReport:
     """Validate pre-loaded FOCUS columns and rows and return a structured report."""
-    report = ValidationReport(path=path, row_count=len(rows), columns=list(columns))
+    collector = _IssueCollector(max_issues=max_issues)
     col_set = set(columns)
     for col in REQUIRED_COLUMNS:
         if col not in col_set:
-            report.issues.append(
+            collector.append(
                 Issue(
                     "ERROR",
                     "missing_required_column",
@@ -495,7 +530,7 @@ def validate_rows(
             )
     for col in RECOMMENDED_COLUMNS:
         if col not in col_set:
-            report.issues.append(
+            collector.append(
                 Issue(
                     "WARN",
                     "missing_recommended_column",
@@ -507,12 +542,11 @@ def validate_rows(
     seen_currencies: set[str] = set()
     invalid_cost_rows = 0
     for idx, row in enumerate(rows, start=1):
-        if _validate_row(idx, row, col_set, report.issues, seen_currencies):
+        if _validate_row(idx, row, col_set, collector, seen_currencies):
             invalid_cost_rows += 1
-    report.invalid_cost_rows = invalid_cost_rows
 
     if len(seen_currencies) > 1:
-        report.issues.append(
+        collector.append(
             Issue(
                 "WARN",
                 "mixed_currencies",
@@ -520,25 +554,38 @@ def validate_rows(
                 column="BillingCurrency",
             )
         )
-    return report
+    return ValidationReport(
+        path=path,
+        row_count=len(rows),
+        columns=list(columns),
+        issues=collector.issues,
+        invalid_cost_rows=invalid_cost_rows,
+        truncated_issues=collector.truncated,
+        max_issues=collector.max_issues,
+        _total_errors=collector.total_errors,
+        _total_warnings=collector.total_warnings,
+    )
 
 
-def validate_file(path: str | Path) -> ValidationReport:
+def validate_file(
+    path: str | Path,
+    max_issues: int | None = DEFAULT_MAX_ISSUES,
+) -> ValidationReport:
     """Validate a FOCUS billing export file (streaming CSV in constant memory)."""
     file_path = Path(path)
     suffix = _validate_path(file_path)
 
     if suffix != ".csv":
         columns, rows = load_rows(file_path)
-        return validate_rows(columns, rows, path=str(file_path))
+        return validate_rows(columns, rows, path=str(file_path), max_issues=max_issues)
 
     columns = _read_csv_columns(file_path)
     col_set = set(columns)
-    report = ValidationReport(path=str(file_path), row_count=0, columns=columns)
+    collector = _IssueCollector(max_issues=max_issues)
 
     for col in REQUIRED_COLUMNS:
         if col not in col_set:
-            report.issues.append(
+            collector.append(
                 Issue(
                     "ERROR",
                     "missing_required_column",
@@ -548,7 +595,7 @@ def validate_file(path: str | Path) -> ValidationReport:
             )
     for col in RECOMMENDED_COLUMNS:
         if col not in col_set:
-            report.issues.append(
+            collector.append(
                 Issue(
                     "WARN",
                     "missing_recommended_column",
@@ -563,13 +610,11 @@ def validate_file(path: str | Path) -> ValidationReport:
     if columns:
         for idx, row in enumerate(iter_rows(file_path), start=1):
             row_count = idx
-            if _validate_row(idx, row, col_set, report.issues, seen_currencies):
+            if _validate_row(idx, row, col_set, collector, seen_currencies):
                 invalid_cost_rows += 1
 
-    report.row_count = row_count
-    report.invalid_cost_rows = invalid_cost_rows
     if len(seen_currencies) > 1:
-        report.issues.append(
+        collector.append(
             Issue(
                 "WARN",
                 "mixed_currencies",
@@ -577,10 +622,24 @@ def validate_file(path: str | Path) -> ValidationReport:
                 column="BillingCurrency",
             )
         )
-    return report
+    return ValidationReport(
+        path=str(file_path),
+        row_count=row_count,
+        columns=columns,
+        issues=collector.issues,
+        invalid_cost_rows=invalid_cost_rows,
+        truncated_issues=collector.truncated,
+        max_issues=collector.max_issues,
+        _total_errors=collector.total_errors,
+        _total_warnings=collector.total_warnings,
+    )
 
 
-def inspect_file(path: str | Path) -> dict[str, Any]:
+def inspect_file(
+    path: str | Path,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
+) -> dict[str, Any]:
     """Return a compact cost, currency, provider, and service summary (streaming O(1) memory)."""
     file_path = Path(path)
     total_billed = Decimal(0)
@@ -589,8 +648,10 @@ def inspect_file(path: str | Path) -> dict[str, Any]:
     by_service: dict[str, Decimal] = {}
     by_category: dict[str, int] = {}
     currencies: set[str] = set()
+    unconverted: set[str] = set()
     row_count = 0
     invalid_cost_rows = 0
+    target_curr = (base_currency or (fx.base if fx is not None else "")).upper() or None
 
     for row in iter_rows(file_path):
         row_count += 1
@@ -600,6 +661,14 @@ def inspect_file(path: str | Path) -> dict[str, Any]:
             invalid_cost_rows += 1
         billed = billed_dec or Decimal(0)
         effective = effective_dec or Decimal(0)
+        curr = str(row.get("BillingCurrency") or "").strip()
+        if curr:
+            currencies.add(curr)
+        if target_curr and curr:
+            billed, ok_b = convert_amount(billed, curr, target_curr, fx)
+            effective, ok_e = convert_amount(effective, curr, target_curr, fx)
+            if not (ok_b and ok_e):
+                unconverted.add(curr)
         total_billed += billed
         total_effective += effective
         prov = str(row.get("ProviderName") or "Unknown").strip() or "Unknown"
@@ -608,11 +677,8 @@ def inspect_file(path: str | Path) -> dict[str, Any]:
         by_service[svc] = by_service.get(svc, Decimal(0)) + effective
         cat = str(row.get("ChargeCategory") or "Unknown").strip() or "Unknown"
         by_category[cat] = by_category.get(cat, 0) + 1
-        curr = str(row.get("BillingCurrency") or "").strip()
-        if curr:
-            currencies.add(curr)
 
-    return {
+    result: dict[str, Any] = {
         "path": str(file_path),
         "rows": row_count,
         "invalid_cost_rows": invalid_cost_rows,
@@ -625,3 +691,9 @@ def inspect_file(path: str | Path) -> dict[str, Any]:
         "effective_cost_by_service": {k: float(round(v, 4)) for k, v in sorted(by_service.items())},
         "rows_by_charge_category": dict(sorted(by_category.items())),
     }
+    if target_curr and (fx is not None or base_currency):
+        result["base_currency"] = target_curr
+        result["fx_unconverted_currencies"] = sorted(unconverted)
+        if fx is not None:
+            result["fx"] = {"base": fx.base, "date": fx.date, "source": fx.source}
+    return result

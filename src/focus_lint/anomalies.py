@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from focus_lint.fx import FxRates, convert_amount
 from focus_lint.validator import _parse_decimal, _parse_iso, _read_csv_columns, iter_rows
 
 SEVERITY_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
@@ -67,6 +68,9 @@ class AnomalyReport:
     anomalies: list[Anomaly] = field(default_factory=list)
     currencies: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    base_currency: str | None = None
+    fx: dict[str, Any] | None = None
+    fx_unconverted_currencies: list[str] = field(default_factory=list)
 
     def highest_severity(self) -> str | None:
         if not self.anomalies:
@@ -80,7 +84,7 @@ class AnomalyReport:
         return any(SEVERITY_ORDER[a.severity] >= limit for a in self.anomalies)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "path": self.path,
             "metric": self.metric,
             "method": self.method,
@@ -95,6 +99,12 @@ class AnomalyReport:
             "warnings": self.warnings,
             "anomalies": [a.to_dict() for a in self.anomalies],
         }
+        if self.base_currency is not None:
+            out["base_currency"] = self.base_currency
+            out["fx_unconverted_currencies"] = self.fx_unconverted_currencies
+            if self.fx is not None:
+                out["fx"] = self.fx
+        return out
 
 
 def _extract_date(raw: Any) -> date | None:
@@ -226,110 +236,49 @@ def _load_policy(policy_path: str | Path | None) -> dict[str, Any]:
     return data
 
 
-def detect_anomalies_from_rows(
-    columns: list[str],
-    rows: Iterable[dict[str, Any]],
-    path: str = "<memory>",
-    metric: str = "EffectiveCost",
-    group_by: tuple[str, ...] = DEFAULT_GROUP_BY,
-    method: str = "mad",
-    threshold: float = 3.5,
-    min_delta_usd: float = 50.0,
-    min_pct_change: float = 20.0,
-    min_new_entity_usd: float = 25.0,
-    include_non_usage: bool = False,
-    lookback_days: int = 1,
-    min_history_samples: int = 4,
-    policy: dict[str, Any] | None = None,
+def score_anomalies_from_aggregates(
+    *,
+    path: str,
+    metric: str,
+    group_by: tuple[str, ...],
+    method: str,
+    threshold: float,
+    min_delta_usd: float,
+    min_pct_change: float,
+    min_new_entity_usd: float,
+    lookback_days: int,
+    min_history_samples: int,
+    suppressions: list[dict[str, Any]],
+    daily_cost: dict[tuple[str, ...], dict[date, Decimal]],
+    daily_qty: dict[tuple[str, ...], dict[date, Decimal]],
+    group_units: dict[tuple[str, ...], set[str]],
+    daily_resources: dict[tuple[str, ...], dict[date, dict[str, Decimal]]],
+    all_dates: set[date],
+    currencies: set[str],
+    rows_scanned: int,
+    rows_used: int,
+    rows_excluded_non_usage: int,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
+    unconverted_currencies: set[str] | None = None,
 ) -> AnomalyReport:
-    """Detect spend spikes, unit-price jumps, and new-entity cold starts on pre-loaded rows."""
-    if method not in {"mad", "zscore"}:
-        raise ValueError("method must be 'mad' or 'zscore'.")
-    if lookback_days < 1:
-        raise ValueError("lookback_days must be >= 1.")
-    if min_history_samples < 2:
-        raise ValueError("min_history_samples must be >= 2.")
-    if not group_by:
-        raise ValueError("group_by must contain at least one column.")
-
-    cfg = policy or {}
-    threshold = _as_non_negative_float("threshold", cfg.get("threshold", threshold))
-    min_delta_usd = _as_non_negative_float("min_delta_usd", cfg.get("min_delta_usd", min_delta_usd))
-    min_pct_change = _as_non_negative_float(
-        "min_pct_change", cfg.get("min_pct_change", min_pct_change)
-    )
-    min_new_entity_usd = _as_non_negative_float(
-        "min_new_entity_usd", cfg.get("min_new_entity_usd", min_new_entity_usd)
-    )
-    suppressions = list(cfg.get("suppressions", []))
-
-    if columns and metric not in columns:
-        raise ValueError(f"Metric column '{metric}' not found in export.")
-
-    # Aggregate daily spend and quantity with Decimal precision to avoid float drift.
-    daily_cost: dict[tuple[str, ...], dict[date, Decimal]] = {}
-    daily_qty: dict[tuple[str, ...], dict[date, Decimal]] = {}
-    group_units: dict[tuple[str, ...], set[str]] = {}
-    daily_resources: dict[tuple[str, ...], dict[date, dict[str, Decimal]]] = {}
-    all_dates: set[date] = set()
-    currencies: set[str] = set()
-    rows_scanned = 0
-    rows_used = 0
-    rows_excluded_non_usage = 0
+    """Score anomalies from pre-aggregated daily maps (shared with single-pass dashboard)."""
     zero = Decimal(0)
-
-    for row in rows:
-        rows_scanned += 1
-        if not columns and rows_scanned == 1 and metric not in row:
-            raise ValueError(f"Metric column '{metric}' not found in export.")
-        cat = str(
-            row.get("ChargeCategory") if row.get("ChargeCategory") is not None else ""
-        ).strip()
-        if not include_non_usage and cat and cat != "Usage":
-            rows_excluded_non_usage += 1
-            continue
-        dt = _extract_date(row.get("ChargePeriodStart"))
-        cost_dec = _parse_decimal(row.get(metric))
-        if dt is None or cost_dec is None:
-            continue
-        rows_used += 1
-        all_dates.add(dt)
-
-        curr = str(
-            row.get("BillingCurrency") if row.get("BillingCurrency") is not None else ""
-        ).strip()
-        if curr:
-            currencies.add(curr)
-
-        qty_dec = _parse_decimal(row.get("ConsumedQuantity"))
-        key = tuple(
-            str(row.get(col) if row.get(col) is not None else "").strip() for col in group_by
-        )
-
-        cost_map = daily_cost.setdefault(key, {})
-        cost_map[dt] = cost_map.get(dt, zero) + cost_dec
-
-        if qty_dec is not None:
-            qty_map = daily_qty.setdefault(key, {})
-            qty_map[dt] = qty_map.get(dt, zero) + qty_dec
-            unit = str(
-                row.get("ConsumedUnit") if row.get("ConsumedUnit") is not None else ""
-            ).strip()
-            if unit:
-                group_units.setdefault(key, set()).add(unit)
-
-        res_id = str(row.get("ResourceId") if row.get("ResourceId") is not None else "").strip()
-        if res_id:
-            res_map = daily_resources.setdefault(key, {}).setdefault(dt, {})
-            res_map[res_id] = res_map.get(res_id, zero) + cost_dec
-
     sorted_currencies = sorted(currencies)
+    unconv = sorted(unconverted_currencies or ())
     warnings: list[str] = []
-    if len(sorted_currencies) > 1:
+    if unconv:
+        warnings.append(
+            f"FX rates missing for {', '.join(unconv)}; those rows were left unconverted."
+        )
+    elif len(sorted_currencies) > 1 and fx is None:
         warnings.append(
             f"Multiple billing currencies detected ({', '.join(sorted_currencies)}); "
             "costs are aggregated without FX conversion."
         )
+
+    fx_meta = {"base": fx.base, "date": fx.date, "source": fx.source} if fx is not None else None
+    target_curr = (base_currency or (fx.base if fx is not None else "")).upper() or None
 
     sorted_dates = sorted(all_dates)
     if not sorted_dates:
@@ -344,6 +293,9 @@ def detect_anomalies_from_rows(
             suppressed_count=0,
             currencies=sorted_currencies,
             warnings=warnings,
+            base_currency=target_curr if (fx is not None or base_currency) else None,
+            fx=fx_meta,
+            fx_unconverted_currencies=unconv,
         )
 
     target_date_objs = sorted_dates[-lookback_days:]
@@ -358,6 +310,9 @@ def detect_anomalies_from_rows(
         suppressed_count=0,
         currencies=sorted_currencies,
         warnings=warnings,
+        base_currency=target_curr if (fx is not None or base_currency) else None,
+        fx=fx_meta,
+        fx_unconverted_currencies=unconv,
     )
 
     for key, series in sorted(daily_cost.items()):
@@ -483,6 +438,137 @@ def detect_anomalies_from_rows(
     return report
 
 
+def detect_anomalies_from_rows(
+    columns: list[str],
+    rows: Iterable[dict[str, Any]],
+    path: str = "<memory>",
+    metric: str = "EffectiveCost",
+    group_by: tuple[str, ...] = DEFAULT_GROUP_BY,
+    method: str = "mad",
+    threshold: float = 3.5,
+    min_delta_usd: float = 50.0,
+    min_pct_change: float = 20.0,
+    min_new_entity_usd: float = 25.0,
+    include_non_usage: bool = False,
+    lookback_days: int = 1,
+    min_history_samples: int = 4,
+    policy: dict[str, Any] | None = None,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
+) -> AnomalyReport:
+    """Detect spend spikes, unit-price jumps, and new-entity cold starts on pre-loaded rows."""
+    if method not in {"mad", "zscore"}:
+        raise ValueError("method must be 'mad' or 'zscore'.")
+    if lookback_days < 1:
+        raise ValueError("lookback_days must be >= 1.")
+    if min_history_samples < 2:
+        raise ValueError("min_history_samples must be >= 2.")
+    if not group_by:
+        raise ValueError("group_by must contain at least one column.")
+
+    cfg = policy or {}
+    threshold = _as_non_negative_float("threshold", cfg.get("threshold", threshold))
+    min_delta_usd = _as_non_negative_float("min_delta_usd", cfg.get("min_delta_usd", min_delta_usd))
+    min_pct_change = _as_non_negative_float(
+        "min_pct_change", cfg.get("min_pct_change", min_pct_change)
+    )
+    min_new_entity_usd = _as_non_negative_float(
+        "min_new_entity_usd", cfg.get("min_new_entity_usd", min_new_entity_usd)
+    )
+    suppressions = list(cfg.get("suppressions", []))
+
+    if columns and metric not in columns:
+        raise ValueError(f"Metric column '{metric}' not found in export.")
+
+    # Aggregate daily spend and quantity with Decimal precision to avoid float drift.
+    daily_cost: dict[tuple[str, ...], dict[date, Decimal]] = {}
+    daily_qty: dict[tuple[str, ...], dict[date, Decimal]] = {}
+    group_units: dict[tuple[str, ...], set[str]] = {}
+    daily_resources: dict[tuple[str, ...], dict[date, dict[str, Decimal]]] = {}
+    all_dates: set[date] = set()
+    currencies: set[str] = set()
+    unconverted: set[str] = set()
+    rows_scanned = 0
+    rows_used = 0
+    rows_excluded_non_usage = 0
+    zero = Decimal(0)
+    target_curr = (base_currency or (fx.base if fx is not None else "")).upper() or None
+
+    for row in rows:
+        rows_scanned += 1
+        if not columns and rows_scanned == 1 and metric not in row:
+            raise ValueError(f"Metric column '{metric}' not found in export.")
+        cat = str(
+            row.get("ChargeCategory") if row.get("ChargeCategory") is not None else ""
+        ).strip()
+        if not include_non_usage and cat and cat != "Usage":
+            rows_excluded_non_usage += 1
+            continue
+        dt = _extract_date(row.get("ChargePeriodStart"))
+        cost_dec = _parse_decimal(row.get(metric))
+        if dt is None or cost_dec is None:
+            continue
+        curr = str(
+            row.get("BillingCurrency") if row.get("BillingCurrency") is not None else ""
+        ).strip()
+        if curr:
+            currencies.add(curr)
+        if target_curr and curr:
+            cost_dec, ok = convert_amount(cost_dec, curr, target_curr, fx)
+            if not ok:
+                unconverted.add(curr)
+        rows_used += 1
+        all_dates.add(dt)
+
+        qty_dec = _parse_decimal(row.get("ConsumedQuantity"))
+        key = tuple(
+            str(row.get(col) if row.get(col) is not None else "").strip() for col in group_by
+        )
+
+        cost_map = daily_cost.setdefault(key, {})
+        cost_map[dt] = cost_map.get(dt, zero) + cost_dec
+
+        if qty_dec is not None:
+            qty_map = daily_qty.setdefault(key, {})
+            qty_map[dt] = qty_map.get(dt, zero) + qty_dec
+            unit = str(
+                row.get("ConsumedUnit") if row.get("ConsumedUnit") is not None else ""
+            ).strip()
+            if unit:
+                group_units.setdefault(key, set()).add(unit)
+
+        res_id = str(row.get("ResourceId") if row.get("ResourceId") is not None else "").strip()
+        if res_id:
+            res_map = daily_resources.setdefault(key, {}).setdefault(dt, {})
+            res_map[res_id] = res_map.get(res_id, zero) + cost_dec
+
+    return score_anomalies_from_aggregates(
+        path=path,
+        metric=metric,
+        group_by=group_by,
+        method=method,
+        threshold=threshold,
+        min_delta_usd=min_delta_usd,
+        min_pct_change=min_pct_change,
+        min_new_entity_usd=min_new_entity_usd,
+        lookback_days=lookback_days,
+        min_history_samples=min_history_samples,
+        suppressions=suppressions,
+        daily_cost=daily_cost,
+        daily_qty=daily_qty,
+        group_units=group_units,
+        daily_resources=daily_resources,
+        all_dates=all_dates,
+        currencies=currencies,
+        rows_scanned=rows_scanned,
+        rows_used=rows_used,
+        rows_excluded_non_usage=rows_excluded_non_usage,
+        base_currency=target_curr if (fx is not None or base_currency) else None,
+        fx=fx,
+        unconverted_currencies=unconverted,
+    )
+
+
 def detect_anomalies(
     path: str | Path,
     metric: str = "EffectiveCost",
@@ -496,6 +582,8 @@ def detect_anomalies(
     lookback_days: int = 1,
     policy_path: str | Path | None = None,
     min_history_samples: int = 4,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> AnomalyReport:
     """Detect spend spikes, unit-price jumps, and new-entity cold starts on a FOCUS export."""
     policy = _load_policy(policy_path)
@@ -516,6 +604,8 @@ def detect_anomalies(
         lookback_days=lookback_days,
         min_history_samples=min_history_samples,
         policy=policy,
+        base_currency=base_currency,
+        fx=fx,
     )
 
 
@@ -525,6 +615,7 @@ def _escape_md_cell(value: str) -> str:
 
 def format_markdown(report: AnomalyReport) -> str:
     """Render an anomaly report as a concise Markdown table for PR comments or incident docs."""
+    sym = "$" if (report.base_currency in {None, "USD"}) else f"{report.base_currency} "
     lines = [
         f"## FinOps Anomaly Report (`{report.metric}`, `{report.method}`)",
         "",
@@ -535,6 +626,9 @@ def format_markdown(report: AnomalyReport) -> str:
     ]
     if report.currencies:
         lines.append(f"- **Currencies:** {', '.join(report.currencies)}")
+    if report.base_currency:
+        fx_note = f" ({report.fx['source']} {report.fx['date']})" if report.fx else ""
+        lines.append(f"- **Reporting currency:** {report.base_currency}{fx_note}")
     for warning in report.warnings:
         lines.append(f"- **Warning:** {warning}")
     lines.append("")
@@ -554,7 +648,7 @@ def format_markdown(report: AnomalyReport) -> str:
         pct = f" ({a.pct_change:+.1f}%)" if a.pct_change is not None else ""
         lines.append(
             f"| {a.severity} | {a.date} | {entity} | `{a.rule}` | "
-            f"${a.actual_cost:.2f} | ${a.expected_baseline:.2f} | "
-            f"+${a.delta_usd:.2f}{pct} | `{a.driver}` |"
+            f"{sym}{a.actual_cost:.2f} | {sym}{a.expected_baseline:.2f} | "
+            f"+{sym}{a.delta_usd:.2f}{pct} | `{a.driver}` |"
         )
     return "\n".join(lines)

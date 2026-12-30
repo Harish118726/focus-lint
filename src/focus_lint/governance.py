@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from focus_lint.fx import FxRates, convert_amount
 from focus_lint.validator import _parse_decimal, _parse_iso, iter_rows
 
 CONFIG_FILENAME = ".focus-lint.json"
@@ -149,6 +150,8 @@ def forecast_spend(
     budget_usd: float | None = None,
     metric: str = "EffectiveCost",
     include_non_usage: bool = False,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> dict[str, Any]:
     """Stream a FOCUS export and project a 30-day spend run rate against an optional budget."""
     if budget_usd is not None and budget_usd < 0:
@@ -162,6 +165,8 @@ def forecast_spend(
     rows_excluded = 0
     invalid_cost_rows = 0
     currencies: set[str] = set()
+    unconverted: set[str] = set()
+    target_curr = (base_currency or (fx.base if fx is not None else "")).upper() or None
 
     for row in iter_rows(file_path):
         cat = str(
@@ -174,16 +179,20 @@ def forecast_spend(
         if cost_dec is None:
             invalid_cost_rows += 1
             continue
-        dt = _row_date(row.get("ChargePeriodStart"))
-        if dt is not None:
-            dates.add(dt)
-        total_spend += cost_dec
-        rows_used += 1
         curr = str(
             row.get("BillingCurrency") if row.get("BillingCurrency") is not None else ""
         ).strip()
         if curr:
             currencies.add(curr)
+        if target_curr and curr:
+            cost_dec, ok = convert_amount(cost_dec, curr, target_curr, fx)
+            if not ok:
+                unconverted.add(curr)
+        dt = _row_date(row.get("ChargePeriodStart"))
+        if dt is not None:
+            dates.add(dt)
+        total_spend += cost_dec
+        rows_used += 1
 
     days_observed = len(dates)
     daily_avg = (total_spend / Decimal(days_observed)) if days_observed > 0 else zero
@@ -211,7 +220,7 @@ def forecast_spend(
             budget_status = "within_budget"
             passed = True
 
-    return {
+    result: dict[str, Any] = {
         "path": str(file_path),
         "metric": metric,
         "currencies": sorted(currencies),
@@ -228,21 +237,37 @@ def forecast_spend(
         "budget_status": budget_status,
         "passed": passed,
     }
+    if target_curr and (fx is not None or base_currency):
+        result["base_currency"] = target_curr
+        result["fx_unconverted_currencies"] = sorted(unconverted)
+        if fx is not None:
+            result["fx"] = {"base": fx.base, "date": fx.date, "source": fx.source}
+    return result
 
 
 def _aggregate_for_diff(
     path: Path,
     metric: str,
-) -> tuple[Decimal, dict[str, Decimal], dict[tuple[str, str], Decimal], int]:
+    target_curr: str | None = None,
+    fx: FxRates | None = None,
+) -> tuple[Decimal, dict[str, Decimal], dict[tuple[str, str], Decimal], int, set[str]]:
     zero = Decimal(0)
     total = zero
     by_provider: dict[str, Decimal] = {}
     by_service: dict[tuple[str, str], Decimal] = {}
     rows_used = 0
+    unconverted: set[str] = set()
     for row in iter_rows(path):
         cost_dec = _parse_decimal(row.get(metric))
         if cost_dec is None:
             continue
+        curr = str(
+            row.get("BillingCurrency") if row.get("BillingCurrency") is not None else ""
+        ).strip()
+        if target_curr and curr:
+            cost_dec, ok = convert_amount(cost_dec, curr, target_curr, fx)
+            if not ok:
+                unconverted.add(curr)
         rows_used += 1
         total += cost_dec
         prov = str(row.get("ProviderName") or "Unknown").strip() or "Unknown"
@@ -250,7 +275,7 @@ def _aggregate_for_diff(
         by_provider[prov] = by_provider.get(prov, zero) + cost_dec
         key = (prov, svc)
         by_service[key] = by_service.get(key, zero) + cost_dec
-    return total, by_provider, by_service, rows_used
+    return total, by_provider, by_service, rows_used, unconverted
 
 
 def diff_exports(
@@ -258,6 +283,8 @@ def diff_exports(
     current_path: str | Path,
     metric: str = "EffectiveCost",
     min_delta_usd: float = 0.0,
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> dict[str, Any]:
     """Compare baseline vs current FOCUS exports (streaming, net + provider/service deltas)."""
     if min_delta_usd < 0:
@@ -265,8 +292,13 @@ def diff_exports(
 
     base_p = Path(baseline_path)
     curr_p = Path(current_path)
-    base_total, base_prov, base_svc, base_rows = _aggregate_for_diff(base_p, metric)
-    curr_total, curr_prov, curr_svc, curr_rows = _aggregate_for_diff(curr_p, metric)
+    target_curr = (base_currency or (fx.base if fx is not None else "")).upper() or None
+    base_total, base_prov, base_svc, base_rows, u_base = _aggregate_for_diff(
+        base_p, metric, target_curr=target_curr, fx=fx
+    )
+    curr_total, curr_prov, curr_svc, curr_rows, u_curr = _aggregate_for_diff(
+        curr_p, metric, target_curr=target_curr, fx=fx
+    )
     zero = Decimal(0)
     floor = Decimal(str(min_delta_usd))
 
@@ -313,7 +345,7 @@ def diff_exports(
         )
     service_deltas.sort(key=lambda item: abs(item["delta_usd"]), reverse=True)
 
-    return {
+    result: dict[str, Any] = {
         "baseline_path": str(base_p),
         "current_path": str(curr_p),
         "metric": metric,
@@ -327,6 +359,12 @@ def diff_exports(
         "by_provider": provider_deltas,
         "by_service": service_deltas,
     }
+    if target_curr and (fx is not None or base_currency):
+        result["base_currency"] = target_curr
+        result["fx_unconverted_currencies"] = sorted(u_base | u_curr)
+        if fx is not None:
+            result["fx"] = {"base": fx.base, "date": fx.date, "source": fx.source}
+    return result
 
 
 def check_tag_coverage(
@@ -334,6 +372,8 @@ def check_tag_coverage(
     required_tags: tuple[str, ...] | list[str] = ("env", "team"),
     min_coverage_pct: float = 0.0,
     metric: str = "EffectiveCost",
+    base_currency: str | None = None,
+    fx: FxRates | None = None,
 ) -> dict[str, Any]:
     """Compute row-level and spend-weighted tag allocation coverage across a FOCUS export."""
     req = tuple(t.strip() for t in required_tags if t.strip())
@@ -351,9 +391,18 @@ def check_tag_coverage(
     per_tag_rows = dict.fromkeys(req, 0)
     per_tag_spend = dict.fromkeys(req, zero)
     untagged_by_provider: dict[str, Decimal] = {}
+    unconverted: set[str] = set()
+    target_curr = (base_currency or (fx.base if fx is not None else "")).upper() or None
 
     for row in iter_rows(file_path):
         cost_dec = _parse_decimal(row.get(metric)) or zero
+        curr = str(
+            row.get("BillingCurrency") if row.get("BillingCurrency") is not None else ""
+        ).strip()
+        if target_curr and curr and cost_dec != 0:
+            cost_dec, ok = convert_amount(cost_dec, curr, target_curr, fx)
+            if not ok:
+                unconverted.add(curr)
         spend_weight = cost_dec if cost_dec > 0 else zero
         total_rows += 1
         total_spend += spend_weight
@@ -397,7 +446,7 @@ def check_tag_coverage(
             "spend_coverage_pct": ts,
         }
 
-    return {
+    result: dict[str, Any] = {
         "path": str(file_path),
         "metric": metric,
         "required_tags": list(req),
@@ -416,3 +465,9 @@ def check_tag_coverage(
         },
         "passed": spend_cov >= min_coverage_pct,
     }
+    if target_curr and (fx is not None or base_currency):
+        result["base_currency"] = target_curr
+        result["fx_unconverted_currencies"] = sorted(unconverted)
+        if fx is not None:
+            result["fx"] = {"base": fx.base, "date": fx.date, "source": fx.source}
+    return result
