@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest a new FOCUS rule, provider mapping preset, or CLI improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Proposal
+      description: Describe the feature, FOCUS rule, or workflow improvement you'd like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Use case / FOCUS spec reference
+      description: Explain how this helps FinOps pipelines or link the relevant FOCUS specification section.
+    validations:
+      required: false

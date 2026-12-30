@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a validation bug, crash, or incorrect rule behavior.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please **anonymize** any billing account IDs, resource IDs, or tags before attaching sample data.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal anonymized reproduction
+      description: Include the command you ran and a tiny CSV/JSON/NDJSON snippet that triggers the issue.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: "focus-lint 0.1.0, Python 3.12, Linux"
+    validations:
+      required: true

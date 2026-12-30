@@ -1,0 +1,4 @@
+BillingAccountId,BillingCurrency,BillingPeriodStart,BillingPeriodEnd,ChargePeriodStart,ChargePeriodEnd,ChargeCategory,BilledCost,EffectiveCost,ProviderName,ServiceName,ServiceCategory,RegionId,ResourceId,SubAccountId,PricingCategory,ConsumedQuantity,ConsumedUnit,Tags
+acct-gcp-001,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,2026-11-10T00:00:00Z,2026-11-10T01:00:00Z,Usage,12.50,10.00,Google Cloud,BigQuery,Analytics,us-central1,proj-a/dataset-1,sub-prod,Committed,2.5,TB,"{""env"":""prod""}"
+acct-gcp-001,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,2026-11-10T00:00:00Z,2026-11-10T01:00:00Z,Credit,-2.00,-2.00,Google Cloud,Compute Engine,Compute,us-central1,vm-01,sub-prod,Standard,0,Hours,"{""env"":""prod""}"
+acct-aws-002,USD,2026-11-01T00:00:00Z,2026-12-01T00:00:00Z,2026-11-11T00:00:00Z,2026-11-11T01:00:00Z,Usage,8.75,8.75,AWS,Amazon S3,Storage,us-east-1,bucket-logs,sub-data,On-Demand,350,GB-Month,"{""team"":""data""}"
