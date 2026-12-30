@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "focus-lint"
-version = "0.1.0"
-description = "Zero-dependency CLI validator and inspector for FinOps FOCUS billing exports (CSV, JSON, NDJSON)."
+version = "0.2.0"
+description = "Zero-dependency CLI validator, inspector, and anomaly detector for FinOps FOCUS billing exports (CSV, JSON, NDJSON)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
 authors = [{ name = "Harish Rettangi" }]
-keywords = ["finops", "focus", "cloud-billing", "gcp", "aws", "azure", "cost-management", "cli"]
+keywords = ["finops", "focus", "anomaly-detection", "cloud-billing", "gcp", "aws", "azure", "cost-management", "cli"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
