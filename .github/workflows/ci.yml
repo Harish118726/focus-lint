@@ -39,6 +39,8 @@ jobs:
         run: |
           focus-lint --version
           python -m focus_lint --version
+          focus-lint --output /tmp/auto_dash.html
+          test -s /tmp/auto_dash.html
           focus-lint validate examples/sample_valid_focus.csv
           focus-lint validate examples/sample_valid_focus.csv --format json
           focus-lint validate examples/sample_valid_focus.csv --format sarif > /tmp/val.sarif

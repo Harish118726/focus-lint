@@ -44,7 +44,7 @@ from focus_lint.validator import (
 )
 from focus_lint.webhooks import format_discord_payload, format_slack_payload
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "DEFAULT_GROUP_BY",

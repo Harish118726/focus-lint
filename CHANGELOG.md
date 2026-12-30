@@ -2,6 +2,18 @@
 
 All notable changes to `focus-lint` are documented in this file.
 
+## 0.3.1 (2026-12-30)
+
+### Audit, Performance & Security Fixes
+- Fixed `anomalies.py` `_as_non_negative_float()` to reject `Infinity` / `-Infinity` via `math.isfinite()` (previously only rejected negative and `NaN`).
+- Fixed `dashboard.py` `Effective Discount` / `Savings` calculation by storing `[date_i, prov_i, svc_i, is_usage, eff, billed]` in the rollup cube so both KPIs filter identically (`Usage` vs `All charges`).
+- Rewrote `normalizer.py` with a precomputed column-index fast path and bounded timestamp/tag caches: 100k-row GCP normalization sped up from `92.06s` to `12.38s` (**7.4× faster**) and peak memory dropped from `0.51 MB` to `0.18 MB`.
+- Added `_trunc()` string bounds in `dashboard.py` so hostile 1 MB cells shrink from `2,105.05 KB` to `59.41 KB` HTML, and dropped `daily_billed` + capped cube to 900 tuples so 365-day × 500-service exports stay strictly `< 95 KB` (`90.50 KB`).
+
+### Unslopped Editorial Dashboard & Zero-Arg Integration
+- Redesigned `focus-dashboard.html` in an institutional warm-charcoal dark mode and editorial paper light mode with asymmetric hero spend card, restrained cobalt/slate/sage/ochre/crimson palette, tabular numerals, single border level, direct `Budget`/`Forecast` label collision avoidance, fixed simulator label headers, unclipped Pareto labels, padded scatter axes, wrapped Anomaly Triage table fitting `1440px`, symmetric `15`-column calendar heatmap, URL-hash tab persistence, and zero horizontal overflow on `375px` mobile.
+- Integrated the dashboard as the default output: running `focus-lint` or `python -m focus_lint` (with no arguments) or `focus-lint run [file] [--open]` executes validation + anomaly detection and writes `focus-dashboard.html`.
+
 ## 0.3.0 (2026-12-30)
 
 ### Streaming Scale, Governance & Zero-Cost Automation
