@@ -79,4 +79,4 @@ jobs:
       - name: Benchmark smoke test
         run: python scripts/benchmark.py --sizes 1000
       - name: Verify wheel build
-        run: python -m pip wheel --no-deps --no-build-isolation -w /tmp/dist .
+        run: python -m pip wheel --no-deps -w /tmp/dist .
