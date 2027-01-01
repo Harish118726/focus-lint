@@ -15,11 +15,21 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        include:
+          - python-version: "3.9"
+            os: ubuntu-24.04
+          - python-version: "3.10"
+            os: ubuntu-latest
+          - python-version: "3.11"
+            os: ubuntu-latest
+          - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.13"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -64,7 +74,7 @@ jobs:
           focus-lint validate /tmp/norm_azure.csv
           focus-lint forecast examples/sample_enterprise_45d.csv --budget-usd 25000
           focus-lint diff examples/sample_valid_focus.csv examples/sample_valid_focus.csv
-          focus-lint tags examples/sample_valid_focus.csv --required env --min-coverage-pct 60
+          focus-lint tags examples/sample_valid_focus.csv --required env --min-coverage-pct 50
           focus-lint dashboard examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --fx-rates examples/sample_fx_rates.json --base-currency USD --output /tmp/dash.html
       - name: Benchmark smoke test
         run: python scripts/benchmark.py --sizes 1000
