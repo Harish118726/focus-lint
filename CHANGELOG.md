@@ -2,6 +2,14 @@
 
 All notable changes to `focus-lint` are documented in this file.
 
+## Unreleased
+
+### CI & Packaging
+- **PR #10 (`ci.yml`):** Pinned Python `3.9` to `ubuntu-24.04` (Ubuntu 26.04 dropped prebuilt Python 3.9 in `setup-python@v5`), aligned the `tags` smoke check threshold with `examples/sample_valid_focus.csv`'s `53.3%` spend coverage (`--min-coverage-pct 50`), and removed `--no-build-isolation` from wheel verification for Python `3.12`/`3.13`. Verified green `5/5` on `main` (run `53191857621`).
+- **PyPI (`v0.4.0`):** Confirmed automated OIDC Trusted Publishing succeeded via `.github/workflows/publish.yml` (run `52852614931`); `focus-lint` is installable via `pip install focus-lint`.
+- **PR #9 (`.github/workflows/example-weekly-finops.yml`):** Bumped `github/codeql-action/upload-sarif` from `v3` to `v4`.
+- **Docs (`README.md`):** Added PyPI version badge, switched Quickstart install to `pip install focus-lint`, and updated PyPI/CI status sections.
+
 ## 0.4.0 (2026-12-30)
 
 ### Multi-Currency FX Conversion (Stdlib Only)
