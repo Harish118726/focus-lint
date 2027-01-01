@@ -1,6 +1,7 @@
 # focus-lint
 
 [![CI](https://github.com/Harish118726/focus-lint/actions/workflows/ci.yml/badge.svg)](https://github.com/Harish118726/focus-lint/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/focus-lint.svg)](https://pypi.org/project/focus-lint/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB.svg)](pyproject.toml)
 [![Dependencies: zero](https://img.shields.io/badge/runtime%20deps-0-success.svg)](pyproject.toml)
@@ -20,7 +21,7 @@ Zero-dependency, offline-first CLI suite for **FinOps FOCUS** billing exports (C
 ## Capabilities (`v0.4.0`)
 
 - **One-command dashboard output:** Running `focus-lint`, `python -m focus_lint`, or `focus-lint run [file] [--open]` executes validation + anomaly detection and outputs `focus-dashboard.html` directly.
-- **Zero runtime dependencies:** Python 3.9+ standard library only.
+- **Zero runtime dependencies:** Python 3.9+ standard library only, published on [PyPI](https://pypi.org/project/focus-lint/) via OIDC Trusted Publishing and verified green across Python `3.9`–`3.13` in GitHub Actions CI (`3.9` on `ubuntu-24.04`, `3.10–3.13` on `ubuntu-latest`).
 - **Live & offline multi-currency FX (`fx`, `--fx-live`, `--fx-rates`, `--base-currency`):** Convert mixed-currency billing exports across 160+ ISO-4217 currencies using exact `Decimal` cross-rates from keyless `open.er-api.com` (fallback: `frankfurter.app`, 12-hour local TTL cache) or offline JSON snapshots. Generated dashboards include an offline **Display Currency** switcher powered by `Intl.NumberFormat` (zero network calls inside HTML).
 - **Bounded O(1) validation & streaming (`--max-issues`):** Row-by-row `iter_rows()` plus a default `--max-issues 500` cap keeps peak memory at **`0.17 MB`** even on 100,000-row broken CSVs (down from `46.90 MB`) and **`0.85 MB`** on 10k-row SARIF output (down from `41.81 MB`), while still reporting exact total error/warning counts and a truncation summary (`--max-issues 0` for unlimited).
 - **Multi-cloud normalizer (`normalize`):** Auto-detects raw **GCP** (BigQuery Billing Export), **AWS** (CUR), and **Azure** (Cost Management) CSVs and writes canonical FOCUS v1.0 CSVs with formula-injection neutralization (`sanitize_cell()`).
@@ -32,7 +33,7 @@ Zero-dependency, offline-first CLI suite for **FinOps FOCUS** billing exports (C
 ## Quickstart
 
 ```bash
-pip install -e .
+pip install focus-lint
 
 # Run the full pipeline and generate focus-dashboard.html (zero arguments)
 focus-lint
@@ -111,12 +112,10 @@ python3 scripts/benchmark.py --sizes 1000,10000,100000
 - Zero external `http(s)` assets, web fonts, CDNs, or telemetry calls inside `focus-dashboard.html`.
 - CSV normalization and dashboard CSV exports neutralize formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
-## PyPI Publishing (OIDC Trusted Publisher)
+## PyPI Publishing & Verified CI
 
-This repository includes [.github/workflows/publish.yml](.github/workflows/publish.yml) using `pypa/gh-action-pypi-publish@release/v1` (zero stored API tokens). To enable `pip install focus-lint`:
-1. On PyPI (`pypi.org/manage/account/publishing/`), register a pending Trusted Publisher for owner `Harish118726`, repo `focus-lint`, workflow `publish.yml`, environment `pypi`.
-2. Create GitHub environment `pypi` under repository **Settings → Environments**.
-3. Publish a GitHub Release to trigger the automated build, `twine check`, and upload.
+- **PyPI package:** Live at [pypi.org/project/focus-lint](https://pypi.org/project/focus-lint/) (`pip install focus-lint`), published automatically on GitHub Release via [.github/workflows/publish.yml](.github/workflows/publish.yml) using OIDC Trusted Publishing (`pypa/gh-action-pypi-publish@release/v1`, zero stored API tokens; `v0.4.0` run [`52852614931`](https://github.com/Harish118726/focus-lint/actions/runs/52852614931) succeeded).
+- **CI matrix:** Verified `5/5` green on `main` (run [`53191857621`](https://github.com/Harish118726/focus-lint/actions/runs/53191857621)): Python `3.9` (`ubuntu-24.04`) and `3.10`, `3.11`, `3.12`, `3.13` (`ubuntu-latest`) — covering `compileall`, `ruff check`, `ruff format --check`, `pytest` (55 tests), CLI smoke tests, `scripts/benchmark.py --sizes 1000`, and wheel build verification.
 
 ## GitHub Action & Pre-commit
 
