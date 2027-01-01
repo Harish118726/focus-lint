@@ -29,6 +29,6 @@ jobs:
         run: focus-lint anomalies examples/sample_enterprise_45d.csv --policy examples/sample_policy.json --format markdown >> "$GITHUB_STEP_SUMMARY"
       - name: Upload SARIF results
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: focus-validate.sarif
